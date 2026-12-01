@@ -232,6 +232,17 @@ def create_robot(cfg: dict):
         flush=True,
     )
 
+    # tool0 是 URDF 里的虚拟标记球（只有 visual、没有 collision），标在指间
+    # 抓取点。腕部相机正对着它，渲染出来是一个黑点，会挡画面、干扰视觉标定，
+    # 这里把整个 link 隐藏掉；只是视觉层，不动 URDF 也不影响物理。
+    n_hidden = 0
+    for prim in Usd.PrimRange(root_prim):
+        if prim.GetName() != "tool0" or not prim.IsA(UsdGeom.Imageable):
+            continue
+        UsdGeom.Imageable(prim).MakeInvisible()
+        n_hidden += 1
+    print(f"[sim_app] tool0 标记已隐藏：{n_hidden} 个 prim", flush=True)
+
     # 把关节 drive 从 acceleration 改成 force：导入器给的类型下 stiffness 的
     # 单位是「角加速度/rad」，实际力矩被关节惯量缩水（实测 625 只等效 44
     # N·m/rad 左右），60Hz 下想靠调大数值补偿会直接发散。改成 force 后
@@ -720,14 +731,16 @@ class Scene:
         q.append(max(0.0, min(1.0, grip)))
         return q
 
-    def set_cube_pose(self, xyz) -> None:
-        """把方块瞬移到指定位置，姿态摆正、速度清零。
+    def set_cube_pose(self, xyz, yaw: float = 0.0) -> None:
+        """把方块瞬移到指定位置与朝向，速度清零。
 
         刚体不能像静态物那样写 xform：PhysX 有自己的位姿 buffer，只改 USD 会
         让画面和物理分叉。这里走 write_root_pose_to_sim 直接改物理位姿。
 
         速度必须一起清零——上一轮掉进杯子的残余速度会带进新一轮，方块刚放下
         就会滑走。传入的 z 是方块几何中心，传台面高度时要自己加 edge/2。
+
+        yaw 绕世界 z：专家会按同一角度转腕部，抓取时两指才能贴合方块侧面。
         """
         import torch
 
@@ -736,7 +749,10 @@ class Scene:
 
         device = self.sim.device
         pos = torch.tensor([[float(v) for v in xyz]], dtype=torch.float32, device=device)
-        quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32, device=device)
+        half = float(yaw) / 2.0
+        quat = torch.tensor(
+            [[math.cos(half), 0.0, 0.0, math.sin(half)]], dtype=torch.float32, device=device
+        )
         self.cube.write_root_pose_to_sim(torch.cat([pos, quat], dim=-1))
         self.cube.write_root_velocity_to_sim(torch.zeros((1, 6), dtype=torch.float32, device=device))
 
@@ -765,16 +781,20 @@ class Scene:
     def read_object_truth(self):
         """回读杯子和小方块的真实位姿，组装成 type=4 帧要的两组数。
 
-        返回 (cup_xyz_height, cube_xyz_edge)：
+        返回 (cup_xyz_height, cube_xyz_edge_yaw)：
         - cup 的 z 必须是**杯口**高度。物理位姿给的是杯体中心，要加 height/2；
           detector 的 ground_truth 判据直接拿这个高度判断方块有没有落进杯里。
-        - cube 的 z 是几何中心，最后一个数跟边长。
+        - cube 的 z 是几何中心，随后是边长和绕世界 z 的 yaw。
 
         读的是 root_pos_w（物理真值），不是下发的指令也不是 spawn 时的占位值：
         type=4 的意义就是「现在实际在哪」，拿别的值下游会做出错误判断。
         """
         cup = self.cup.data.root_pos_w[0].detach().cpu().tolist()
-        cube = self.cube.data.root_pos_w[0].detach().cpu().tolist()
+        cube_pos = self.cube.data.root_pos_w[0].detach().cpu().tolist()
+        # (w, x, y, z) → 绕世界 z 的 yaw。专家按它转腕部，抓取时两指才能
+        # 贴住方块的侧面；读物理真值而不是下发值，方块被碰歪了也能跟上。
+        qw, qx, qy, qz = (float(v) for v in self.cube.data.root_quat_w[0].detach().cpu().tolist())
+        cube_yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
 
         cup_height = float(self.cfg["cup"]["height"])
         cube_edge = float(self.cfg["cube"]["edge"])
@@ -785,7 +805,13 @@ class Scene:
             float(cup[2]) + cup_height / 2.0,
             cup_height,
         )
-        cube_truth = (float(cube[0]), float(cube[1]), float(cube[2]), cube_edge)
+        cube_truth = (
+            float(cube_pos[0]),
+            float(cube_pos[1]),
+            float(cube_pos[2]),
+            cube_edge,
+            cube_yaw,
+        )
         return cup_truth, cube_truth
 
     def render_all(self) -> list:

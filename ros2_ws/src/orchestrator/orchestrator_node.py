@@ -36,7 +36,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import random
 import threading
 import time
 
@@ -90,6 +92,11 @@ class Orchestrator(Node):
         self.trial_timeout = float(cfg.get("trial_timeout_s", 20.0))
         self.cube_z = float(self.task["spawn"]["cube"]["center"][2])
         self.base = [float(v) for v in self.task["spawn"]["cube"]["center"][:2]]
+        # 方块朝向随机幅度（弧度）：stage0.cube_yaw_deg 是 ± 幅度，0 表示不随机。
+        # 每轮独立采样，专家按真值 yaw 转腕部对齐抓取。
+        stage0 = (self.task.get("spawn") or {}).get("randomization", {}).get("stage0", {})
+        self.yaw_amp = math.radians(float(stage0.get("cube_yaw_deg", 0.0)))
+        self.rng = random.Random()
 
         self.abort = False
         self.busy = False
@@ -421,8 +428,13 @@ class Orchestrator(Node):
                     if self.abort or self.stop_requested:
                         break
                     idx += 1
-                    self.get_logger().info(f"=== 试次 {idx}/{total}  位置 ({x:.3f}, {y:.3f}) 第 {r + 1} 轮")
-                    trial = self.run_trial(idx, x, y)
+                    # 朝向按轮采样：同一位置多轮也能覆盖不同角度
+                    yaw = self.yaw_amp * self.rng.uniform(-1.0, 1.0)
+                    self.get_logger().info(
+                        f"=== 试次 {idx}/{total}  位置 ({x:.3f}, {y:.3f}) "
+                        f"朝向 {math.degrees(yaw):.1f}° 第 {r + 1} 轮"
+                    )
+                    trial = self.run_trial(idx, x, y, yaw)
                     summary["trials"].append(trial)
                     ok = sum(1 for t in summary["trials"] if t["success"])
                     self.get_logger().info(f"进度：{ok}/{len(summary['trials'])} 成功")
@@ -451,9 +463,16 @@ class Orchestrator(Node):
         msg.data = json.dumps({"id": idx, "event": event})
         return msg
 
-    def run_trial(self, idx: int, x: float, y: float) -> dict:
+    def run_trial(self, idx: int, x: float, y: float, yaw: float = 0.0) -> dict:
         t0 = time.monotonic()
-        trial = {"id": idx, "x": round(x, 4), "y": round(y, 4), "success": False, "reason": ""}
+        trial = {
+            "id": idx,
+            "x": round(x, 4),
+            "y": round(y, 4),
+            "yaw_deg": round(math.degrees(yaw), 2),
+            "success": False,
+            "reason": "",
+        }
 
         # 0. 开跑前确认下游都活着且就绪。放在最前面：此时还没有任何副作用，
         #    跳过试次不会留下半截 episode，也不会把脏数据算进统计。
@@ -470,7 +489,7 @@ class Orchestrator(Node):
         if not self.call(
             self.cli_place,
             "sim.place",
-            Place.Request(x=x, y=y, z=self.cube_z),
+            Place.Request(x=x, y=y, z=self.cube_z, yaw=yaw),
             timeout=10.0,
         ):
             trial["reason"] = "place_failed"

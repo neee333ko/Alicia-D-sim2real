@@ -239,8 +239,8 @@ def test_info_frame_caches_intrinsics_per_camera():
 
 def test_object_frame_maps_eight_doubles():
     b = make_bridge()
-    # cup(x,y,z,height) + cube(x,y,z,edge)
-    payload = struct.pack("<8d", 0.60, 0.10, 0.12, 0.09, 0.45, -0.05, 0.02, 0.03)
+    # cup(x,y,z,height) + cube(x,y,z,edge,yaw)
+    payload = struct.pack("<9d", 0.60, 0.10, 0.12, 0.09, 0.45, -0.05, 0.02, 0.03, 0.40)
     b._on_object(payload, 1700000002.0)
 
     assert len(b.pub_object.sent) == 1
@@ -249,6 +249,7 @@ def test_object_frame_maps_eight_doubles():
     assert msg.cup_height == pytest.approx(0.09)
     assert (msg.cube_pose.x, msg.cube_pose.y, msg.cube_pose.z) == pytest.approx((0.45, -0.05, 0.02))
     assert msg.cube_edge_m == pytest.approx(0.03)
+    assert msg.cube_yaw == pytest.approx(0.40)
     assert msg.header.frame_id == "world"
     assert b.n_frames[T_OBJECT] == 1
 
@@ -498,7 +499,7 @@ def test_setup_roundtrip_publishes_truth_before_ack(sim_env):
         if kind != CMD_SETUP:
             return
         fake.send_state(
-            T_OBJECT, struct.pack("<8d", 0.60, 0.10, 0.12, 0.09, 0.45, -0.05, 0.02, 0.03)
+            T_OBJECT, struct.pack("<9d", 0.60, 0.10, 0.12, 0.09, 0.45, -0.05, 0.02, 0.03, 0.0)
         )
         fake.send_state(T_PLACE_DONE, bridge_mod.PLACE_DONE_STRUCT.pack(vals[3], True))
 

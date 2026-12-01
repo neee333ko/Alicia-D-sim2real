@@ -3,7 +3,7 @@
 > 目标：从单任务实机 ACT，演进到「多任务 / 多物体 / 仿真预训练 / 真机闭环」的工程化系统。
 > 前置：实机链路已跑通（真机 + 相机 + SDK + LeRobot 数据集 + ACT 训练，在 2080 那台）；仿真环境已装好（Isaac Sim 5.1 + Isaac Lab 2.3.2，在 3090 那台）。
 > 总周期：一人全职约 4~5 个月（含 ROS 2 改造）。
-> 更新：2026-11-26（recorder 落地、FastDDS profile、L2 端到端集成测试）
+> 更新：2026-12-01（专家轨迹外置到 task.yaml、方块 yaw 对齐、仿真 60Hz 物理 + 30fps 数据、L3 集成测试）
 
 ---
 
@@ -14,14 +14,14 @@
 | 机器 | 单机（2080 Ti） | **两台**：2080 挂真机，3090 跑仿真 | 机械臂在 2080，Isaac Sim 装在 3090 |
 | ROS 2 装法 | RoboStack 或 Docker | **apt 装系统级 Humble** | 22.04 原生支持；不在 docker 组；Docker 也不解决显示 |
 | 仿真选型 | MuJoCo 起步 → ManiSkill3 | **Isaac Lab 2.3.2 直接用** | 已装好并验证能起；MuJoCo 只做过 URDF 加载 |
-| 任务 | 笔 + 容器 | **35mm 木方块 + 260ml 锥形塑料杯** | 方块在仿真里是原生 primitive，不用建模；橙色好做分割 |
+| 任务 | 笔 + 容器 | **25mm 黑色方块 + 60mm 锥形塑料杯** | 方块在仿真里是原生 primitive，不用建模；黑色方块与洋红杯身对比度高 |
 | 阶段 0 | 先定 3 个任务 | **先定 1 个** | 单任务跑通再谈扩展 |
 | 阶段 2 对照 | 各 20 次 | **各 50 次，配对同一批初始位姿** | 20 次分不出 15 个百分点的差别 |
 | 首要投入 | 渲染真实性 | **评测无人化** | 数据端能无限堆，评测端是人的时间锁死的 |
 | 存储路径 | `~/datasets/` | **全部在 `pi/` 下** | 数据和工程文件只放一处 |
 | 判定方式 | 未定 | **只用视觉，真机仿真同一套** | 仿真读真值会和真机不可比 |
 | 时序 | 写在 policy 里 | **拆出 `action_executor`** | 换模型不影响执行策略 |
-| 频率 | 未定 | **全链路 30Hz** | 相机/关节/动作必须同一个 fps |
+| 频率 | 未定 | **全链路 30Hz**（仿真物理 60Hz，每张渲染帧走 2 个物理步） | 相机/关节/动作必须同一个 fps |
 
 实现过程中对本方案的修订（2026-11-12 ~ 11-16）：
 
@@ -136,7 +136,7 @@ sudo apt install -y ros-humble-desktop python3-colcon-common-extensions python3-
 
 这套接口是全局契约。真机模式和仿真模式必须逐字一致，否则后面每加一个节点都要改两套代码。
 
-**频率约定：全链路 30Hz。** 相机采图 30fps、`/joint_commands` 30Hz、训练数据集 30fps、chunk 里每一步代表 1/30 秒。这五个数必须一致，改一个就要一起改——错位不会报错，只会让策略的整个时间轴偏掉（比如按 50Hz 采、按 30Hz 训，动作会慢 1.67 倍）。`/joint_states` 是例外：仿真侧随物理步长发 60Hz，真机 `driver_node` 是 30Hz；`recorder` 按时间戳在缓冲里取「图像之后的第一条」当 action，两种频率都能配。
+**频率约定：全链路 30Hz。** 相机采图 30fps、`/joint_commands` 30Hz、训练数据集 30fps、chunk 里每一步代表 1/30 秒。这五个数必须一致，改一个就要一起改——错位不会报错，只会让策略的整个时间轴偏掉（比如按 50Hz 采、按 30Hz 训，动作会慢 1.67 倍）。`/joint_states` 是例外：真机 `driver_node` 是 30Hz；仿真侧物理 60Hz、每张渲染帧走 2 个物理步，所以每帧发一条，即 1/30 秒物理时间一条，数据集 30fps 与物理时间严格对齐（渲染慢只会拖慢墙钟，不改变这个比例）。`recorder` 按时间戳在缓冲里取「图像之后的第一条」当 action，两种频率都能配。
 
 ### 4.1 节点
 
@@ -147,11 +147,11 @@ sudo apt install -y ros-humble-desktop python3-colcon-common-extensions python3-
 | `action_executor` | 2080 | `alicia/base:1.0` | ✅ 已实现，假机械臂验证过 30Hz 派发和重连 |
 | `policy_node` | 2080 | `alicia/policy:1.0` | ✅ 已实现；没有真 checkpoint，没跑通过一次完整推理 |
 | `success_detector` | 2080 | `alicia/base:1.0` | ✅ 已实现 `vision` / `ground_truth` 两种判据与 `/detector/status`；合成图像验证过成功/超时路径 |
-| `sim_bridge` | 3090 | `alicia/base:1.0` | ✅ 已实现 `/sim/setup`、`/sim/place`、`ObjectPose` 发布、`/sim/status`；假 sim_app 验证过协议和断线重连。指令的服务端还要等 `sim_app` |
+| `sim_bridge` | 3090 | `alicia/base:1.0` | ✅ 已实现 `/sim/setup`、`/sim/place`、`ObjectPose` 发布、`/sim/status`；假 sim_app 验证过协议和断线重连，真 Isaac 由 L3 验证 |
 | `sim_expert` | 3090 | `alicia/driver:1.0` | ✅ action server + `/expert/status`；轨迹由 `/object/pose` 真值生成，容器内 27 例通过 |
 | `recorder_node` | 2080 | `alicia/recorder:1.0` | ✅ 已实现：订阅 `/joint_states` + 两路图像，按 `/orch/trial` 开关窗，staging → 回灌 LeRobot 数据集；39 个单测 + L2 集成通过 |
 | `orchestrator`（旧称 `eval_orchestrator`） | 2080 / 3090 | `alicia/base:1.0` | ✅ 编排、服务、状态检查、abort 已实现并在容器内测通；sim / expert / recorder / detector 四路状态齐全 |
-| `sim_app` | 3090 | 宿主 conda `robot_sim`（py3.11） | ✅ 已实现：场景/相机/杯子/机械臂 + 10Hz 真值推送；L2 用 `tests/integration/fake_sim_app.py` 替身验证协议 |
+| `sim_app` | 3090 | 宿主 conda `robot_sim`（py3.11） | ✅ 已实现：场景/相机/杯子/机械臂 + 10Hz 真值推送、`/sim/setup`/`/sim/place`；L2 用 `tests/integration/fake_sim_app.py` 替身验证协议，L3 用真 Isaac 验证抓取与真值 |
 | `sim_scene` | 3090 | — | ✅ 已并入 `sim_app/scene.py`，不再单列进程 |
 | `robot_state_publisher` | 2080 | 现成 ROS 包 | ⬜ 未接入 |
 
@@ -174,7 +174,7 @@ sudo apt install -y ros-humble-desktop python3-colcon-common-extensions python3-
 | `/camera/wrist/camera_info` | `sensor_msgs/CameraInfo` | 同上 | policy、recorder |
 | `/detector/mask` | `sensor_msgs/Image`（mono8，有人订阅才发） | success_detector | 人（调阈值） |
 | `/orch/trial` | `std_msgs/String`（JSON：id + event，transient_local） | orchestrator | recorder、detector |
-| `/object/pose` | `alicia_interfaces/ObjectPose`（仿真真值：杯口中心、杯高、方块中心、边长） | sim_bridge | sim_expert、detector（`ground_truth` 判据；`vision` 模式下不读） |
+| `/object/pose` | `alicia_interfaces/ObjectPose`（仿真真值：杯口中心、杯高、方块中心、边长、方块 yaw） | sim_bridge | sim_expert、detector（`ground_truth` 判据；`vision` 模式下不读） |
 | `/sim/status` | `std_msgs/String`（JSON，5Hz，transient_local） | sim_bridge | orchestrator |
 | `/expert/status` | `std_msgs/String`（JSON，5Hz，transient_local） | sim_expert | orchestrator |
 | `/detector/status` | `std_msgs/String`（JSON，5Hz，transient_local） | success_detector | orchestrator |
@@ -190,15 +190,15 @@ sudo apt install -y ros-humble-desktop python3-colcon-common-extensions python3-
 | `/exec/start` / `/exec/stop` | `std_srvs/Trigger` | action_executor | ✅ |
 | `/record/start` / `/record/stop` | — | recorder_node | ❌ 已删除，改由 `/orch/trial` 的 begin/end 驱动 |
 | `/orch/start` / `/orch/stop` / `/orch/abort` | `std_srvs/Trigger` | orchestrator | ✅ 已实现 |
-| `/sim/setup` | 自定义 `Setup.srv`（cup_x/cup_y/cup_z） | sim_bridge | ✅ bridge 侧已实现（转发 `CMD_SETUP`）；服务端待 `sim_app` |
-| `/sim/place` | 自定义 `Place.srv`（x/y/z） | sim_bridge | ✅ bridge 侧已实现（转发 `CMD_PLACE`）；一次完成「摆方块 + 机械臂复位」，原子返回 |
+| `/sim/setup` | 自定义 `Setup.srv`（cup_x/cup_y/cup_z） | sim_bridge | ✅ 已实现（转发 `CMD_SETUP`），sim_app 侧按坐标重摆杯子 |
+| `/sim/place` | 自定义 `Place.srv`（x/y/z/yaw） | sim_bridge | ✅ bridge 侧已实现（转发 `CMD_PLACE`）；一次完成「摆方块（含朝向）+ 机械臂复位」，复位固定等满 4s，原子返回 |
 | `/expert/run_once` | action `RunOnce` | sim_expert | ✅ 已实现，goal `{id}`、feedback `{phase, progress}`、result `{success, message, duration_s}` |
 
 自定义消息在 `alicia_interfaces`：
 
 | 接口 | 字段 |
 |---|---|
-| `ObjectPose.msg` | `header`、`cup_pose`（杯口中心）、`cup_height`、`cube_pose`（几何中心）、`cube_edge_m` |
+| `ObjectPose.msg` | `header`、`cup_pose`（杯口中心）、`cup_height`、`cube_pose`（几何中心）、`cube_edge_m`、`cube_yaw`（绕世界 z 的朝向，弧度） |
 | `RunOnce.action` | goal `int32 id`；result `bool success, string message, float32 duration_s`；feedback `string phase, float32 progress` |
 
 `ObjectPose` 的 `header.stamp` 是采集时刻。**`/sim/place` 返回 success 之前，sim_bridge 必须已经把新方块的 `/object/pose` 至少发过一次**——expert 在轨迹开头只读一次位姿，否则会抓到上一试次的位置。
@@ -218,7 +218,7 @@ sudo apt install -y ros-humble-desktop python3-colcon-common-extensions python3-
 - **时间戳一律用 ROS 时钟**（`get_clock().now()`），不用 `time.time()`。chunk 的 stamp 来自相机/仿真的 `header.stamp`，`action_executor` 也用同一个源比较。混用会让 chunk 全被判过期，表现是"策略在推理但机械臂不动"。唯一例外是 `/{node}/status` 的 `stamp`：它用墙钟 `time.time()`，因为 orchestrator 也是用 `time.time()` 算年龄；跟 ROS 时钟混用会在仿真的 `/clock` 停住时把所有节点判成失联。
 - **所有消息必须填 `header.stamp`**（采集时刻，不是发布时刻）。
 - **policy_node 观测对齐**：三路各缓存 5 帧，以最新图像为锚，关节状态取离锚点最近的一帧，相差 ≤ 一帧（33ms）即同一时刻；找不到就跳过，由 executor 在 150ms 后重发。
-- **录制对齐（recorder）**：以图像 `stamp` 为采样时刻；`/joint_states` 滚动保留最近 0.3s，取满足 `state[i] <= t_img <= state[i+1]` 的相邻对，左邻当 `observation.state`、右邻当 `action`。两路图像相差 > 50ms 判为不同步、丢弃该拍；图像比最新 state 还新时先暂存，等 state 到齐再出帧。`action` 取下一时刻实际位置而不是 `/joint_commands`，真机拖动示教与仿真同分布。
+- **录制对齐（recorder）**：以图像 `stamp` 为采样时刻；`/joint_states` 滚动保留最近 0.3s，取满足 `state[i] <= t_img <= state[i+1]` 的相邻对，左邻当 `observation.state`、右邻当 `action`。两路图像 `stamp` 不一致时**先等另一路**（不推进水位、不计丢帧）——`try_frame` 也会被关节回调触发，不这样做会把一整拍两张图都丢掉；真正迟到超过 50ms 才判不同步丢弃。图像比最新 state 还新时先暂存，等 state 到齐再出帧。`action` 取下一时刻实际位置而不是 `/joint_commands`，真机拖动示教与仿真同分布。
 - **给 `uint8[]` 字段赋值必须用 `array.array("B", data)`，不能直接赋 `bytes`**。rclpy 会对 `bytes` 做逐元素校验，921KB 从 3000+ fps 掉到 6.6 fps，而且不报错。
 - **图像 QoS 用 best_effort**：丢一帧不影响策略，reliable 会在丢包时把相机节点堵住。
 - **`/orch/trial` 与各 `/{node}/status` 用 transient_local**，后启动的节点也能拿到最后一条。发布方必须用同样的 durability，否则 QoS 不兼容、根本匹配不上。
@@ -256,6 +256,17 @@ recorder:
   align_tol_s: 0.05           # 两路图像同步容差（≈1.5 个图像周期）
   state_history_s: 0.3        # state 滚动缓冲；也是能容忍的图像延迟上限
   result_timeout_s: 10.0      # end 之后等 /orch/result，超时按失败归档
+
+sim_app:                      # sim_app/scene.yaml
+  sim: {physics_hz: 60, render_hz: 30}    # steps_per_render = 2，一帧 = 1/30s 物理时间
+  place: {home_timeout_s: 4.0, settle_tol_rad: 0.05, settle_hold_s: 0.2}
+
+sim_expert:                   # task.yaml 的 expert 段
+  rate_hz: 30
+  sequence:                   # anchor ∈ cube/cube_top/cup；dz 为高度偏移；yaw: cube 按其后的位姿沿用真值朝向
+    - {anchor: cube_top, dz: 0.10, grip: 1.0, label: 移动到抓取上方}
+    - {anchor: cube_top, dz: 0.10, grip: 1.0, yaw: cube, label: 原地旋转对齐}
+    # … 下降/闭合/抬升/移到杯口/松开/撤离
 ```
 
 ### 4.6 QoS
@@ -322,7 +333,7 @@ recorder:
 ```
 run_trial(idx, x, y)
  0. wait_ready(ready_wait_s)   四路 status 全部 liveness+readiness+未过期，否则跳过
- 1. /sim/place  {x, y, cube_z} 摆方块 + 机械臂复位，失败 → reason=place_failed，直接返回
+ 1. /sim/place  {x, y, cube_z, yaw} 摆方块（含朝向）+ 机械臂复位，失败 → reason=place_failed，直接返回
  2. 置 current_trial=idx → publish /orch/trial {id, "begin"}
  3. /expert/run_once  action   失败/超时 → reason=expert_failed
  4. result_event.wait(trial_timeout)  收到同 id 的 /orch/result → success/reason
@@ -434,6 +445,10 @@ y = base_y + (i // 10 % 10 - 5) * radius / 5.0
 
 即 `i=0..99` 覆盖以 `base` 为中心、边长 `2*radius` 的方形区域；`i%10` 是列、`i//10` 是行，`-5` 让中心对齐 `base`。`z` 取 task.yaml 里方块质心高度。
 
+朝向：每轮在 `±stage0.cube_yaw_deg` 内均匀采样（0 表示不随机），随 `/sim/place` 的 `yaw` 下发；专家按 `/object/pose.cube_yaw` 把腕部转到与方块对齐的角度再下爪。
+
+专家轨迹写在 `task.yaml` 的 `expert.sequence`：每步 `{anchor, dz, grip, label}`，`anchor` 取 `cube`（几何中心）/ `cube_top`（顶面）/ `cup`（杯心），`dz` 是在该点之上的高度偏移；可选 `yaw: cube` 表示从这一步起按真值朝向摆腕部（粘性，直到被覆盖）。节点只做 anchor→位姿→IK，不再内置轨迹。
+
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `mode` | `expert` | 目前只支持 expert，其他值启动即退出 |
@@ -443,7 +458,7 @@ y = base_y + (i // 10 % 10 - 5) * radius / 5.0
 | `status_timeout_s` | 3.0 | 状态过期阈值 |
 | `ready_wait_s` | 3.0 | 每试次等就绪的上限 |
 
-汇总输出 `expert_run_<timestamp>.json`：`mode/task/started/finished/count/rounds_per_position/success/aborted/trials[]`，每条 trial 含 `id/x/y/success/reason/duration_s`，有结论时附 detector 原始字段。
+汇总输出 `expert_run_<timestamp>.json`：`mode/task/started/finished/count/rounds_per_position/success/aborted/trials[]`，每条 trial 含 `id/x/y/yaw_deg/success/reason/duration_s`，有结论时附 detector 原始字段。
 
 ### 5.11 运行
 
@@ -476,11 +491,15 @@ orchestrator ──/sim/place──→ sim_bridge ──unix socket──→ fak
      └──/orch/result←── success_detector ←──/object/pose────┘
 ```
 
-真进程、真 ROS、两个容器（driver + recorder，都要 `--ipc=host` 与 FastDDS profile）+ 宿主 `fake_sim_app.py` 替身（无需 Isaac）。4 个用例覆盖完整专家轨迹采集，1280×720 / 图像 30Hz / 关节 60Hz 下实测每集 ≈ 29Hz、`missing=1 stale=0`，数据集 parquet 可读。跑完后 recorder 用 `docker stop`（SIGTERM）而不是 `rm -f`，否则 `shutdown()` 里的 `finalize()` 不会执行、parquet 缺 footer。
+真进程、真 ROS、两个容器（driver + recorder，都要 `--ipc=host` 与 FastDDS profile）+ 宿主 `fake_sim_app.py` 替身（无需 Isaac）。4 个用例覆盖完整专家轨迹采集，1280×720 / 图像 30Hz / 关节 60Hz 下实测每集 ≈ 30Hz、`missing=1 stale=0`，数据集 parquet 可读。跑完后 recorder 用 `docker stop`（SIGTERM）而不是 `rm -f`，否则 `shutdown()` 里的 `finalize()` 不会执行、parquet 缺 footer。
 
 ```bash
 RUN_L2=1 python3 -m pytest --noconftest tests/integration/test_pipeline.py -s
 ```
+
+**L3 集成测试** `tests/integration/test_sim_e2e.py`（`RUN_L3=1`，默认 skip）：真 Isaac（宿主 `robot_sim`）+ 四节点容器（orchestrator / sim_expert / sim_bridge / success_detector）+ recorder 容器，宿主与容器共用绝对路径、各自 `--ipc=host`。`sim_harness.py` 负责起停 Isaac（干净环境、进程组收尾），`test_sim_smoke.py` 只验证启动链路（约 70s）。3 个用例覆盖：专家 3 试次成功、`/object/pose` 真值确认方块在杯内、数据集 meta 集数与 parquet footer 可读。GPU 用 `L3_GPU` 指定（不指定就挑显存最多的），试次数用 `L3_TRIALS`（默认 3）。
+
+已知代价：两路 720p AV1 串行编码，每集回灌约 38s（首集 ~77s），批采 20 条约 20 分钟；渲染 20fps 左右，墙钟慢于实时，但数据时间轴按 1/30s 物理时间对齐，不受影响。
 
 尚未对接的部分：
 
@@ -490,7 +509,7 @@ RUN_L2=1 python3 -m pytest --noconftest tests/integration/test_pipeline.py -s
 | 判定样本新鲜度 | 判据不检查 `/object/pose` 的采样时刻，位姿流断掉后旧坐标仍参与 `_settled` 与 hold，理论上可判出「假成功」。当前按"不过度保护"取舍，未加防护 |
 | recorder 崩溃保护 | 依赖 SIGTERM 触发 `shutdown()` → `LeRobotDataset.finalize()`；SIGKILL / 进程崩溃时 parquet writer 不写 footer，整份数据集读不出来 |
 | `calib/detector.yaml` 旧阈值 | `radius_px: 35` 仍是 640×480 时代的；cube 的 HSV 也还是红色（方块已改黑色） |
-| `sim_app` 真值验收 | 协议（含 `type=4` 必须先于 `type=5`）已由 L2 覆盖；Isaac 侧接触/渲染正确性仍靠 L1 手工验证 |
+| `sim_app` 真值/物理 | 协议、place/真值 yaw 与真实抓取已由 L3 覆盖（3/3 成功、方块在杯内）；接触参数与渲染真实性仍靠手工比对 |
 
 ---
 
@@ -498,12 +517,12 @@ RUN_L2=1 python3 -m pytest --noconftest tests/integration/test_pipeline.py -s
 
 ### 阶段 0：定义标准（已完成大半）
 
-单任务：**方块放进杯子**（`pi/sim_test/task.yaml`）。
+单任务：**方块放进杯子**（`pi/task.yaml`）。
 
 | 项目 | 状态 |
 |---|---|
 | 任务 | 方块放进杯子 |
-| 物体 | 35mm 木方块（红色/黑色）、260ml 锥形塑料杯（橙色） |
+| 物体 | 25mm 黑色硬塑料方块、60×80mm 锥形塑料杯（洋红） |
 | 动作空间 | 6 关节弧度 + 夹爪 0~1 |
 | 观测 | front + wrist 1280×720，位置固定，整个数据集期间不许动 |
 | 成功判据 | 方块质心进杯口圆 + 停稳 0.5s + 保持 2s；仿真读真值，真机读画面 |
@@ -535,7 +554,7 @@ export CUDA_VISIBLE_DEVICES=<剩余显存最多的卡>
 1. Alicia-D URDF → USD，加 50mm 夹爪；关节零位/限位/速度对齐实机
 2. 场景：桌子 + 方块（Box primitive）+ 杯子（外柱减内柱，参数化）
 3. 两路相机：位姿与内参对齐真机
-4. 脚本演示生成器：IK 抓取 → 抬升 → 移到杯口 → 松手
+4. 脚本演示生成器：轨迹按 `task.yaml` 的 `expert.sequence` 走（IK 抓取 → 抬升 → 移到杯口 → 松手），腕部按 `cube_yaw` 对齐
 5. sim_bridge 节点
 ```
 
@@ -701,7 +720,7 @@ pi/
 │   ├── alicia_interfaces/{srv/Setup.srv, srv/Place.srv, action/RunOnce.action, msg/ObjectPose.msg}
 │   └── recorder/recorder_node.py           # LeRobot 录制（staging → 回灌）
 ├── tests/                      # 容器内 pytest：orchestrator + sim_expert + recorder
-│   └── integration/            # L2 端到端：test_pipeline.py + fake_sim_app.py
+│   └── integration/            # L2 test_pipeline.py + fake_sim_app.py；L3 test_sim_e2e.py + sim_harness.py；test_sim_smoke.py
 ├── scripts/                    # ⬜ 待建：record/train/eval 的入口
 ├── sim_test/                   # 仿真环境验证脚本
 │   ├── smoke_isaaclab.py
@@ -730,14 +749,15 @@ pi/
 | `driver_node` | dry_run：限位、速度限幅、NaN 拦截、看门狗、`/arm/home` 流程 |
 | `action_executor` | 假机械臂：30Hz 派发、按时间请求 chunk、时间戳对齐、断线重连 |
 | `policy_node` | 未跑通（没有真 checkpoint）；接口和观测对齐逻辑写完 |
-| `success_detector` | 合成图像：成功路径 2.1s 出结果，超时/手动结束路径；`ground_truth` 判据与 `/detector/status` 已实现，未运行验证 |
-| `sim_bridge` | 假 sim_app：协议往返、关节 30Hz、图像吞吐、断线重连；`/sim/setup`、`/sim/place`、`ObjectPose`、`/sim/status` 已实现，未运行验证 |
+| `success_detector` | 合成图像：成功路径 2.1s 出结果，超时/手动结束路径；`ground_truth` 判据已由 L3 真值验证 |
+| `sim_bridge` | 协议往返、关节/图像吞吐、断线重连；`/sim/setup`、`/sim/place`（含 yaw）、`ObjectPose`、`/sim/status` 均由 L2/L3 运行验证 |
 | 相机启动 | launch + 参数 + udev + 标定模板，未接真机 |
 | `orchestrator` | 容器内真 ROS：44 个用例（25 纯逻辑 + 19 假下游集成），覆盖服务失败/超时、abort 真 cancel、begin/end 顺序、未就绪跳过、汇总输出 |
-| `sim_expert` | 27 个用例（假 IK + 桩 sleep）：IK 跳解拦截、插值限速、断流与取消、夹爪保持、action 四条收尾路径 |
+| `sim_expert` | 27 个用例（假 IK + 桩 sleep）：IK 跳解拦截、插值限速、断流与取消、夹爪保持、action 四条收尾路径；轨迹由 `task.yaml` 的 `expert.sequence` 生成，腕部按 `cube_yaw` 对齐（L2/L3 已验） |
 | `recorder` | 39 个单测；L2 端到端每集 ≈ 29Hz、`missing=1 stale=0`，回灌出的 parquet 可读 |
-| `sim_app` | 场景/相机/杯子/机械臂 + 10Hz 真值已实现，Isaac 侧手工验证；协议由 L2 的 `fake_sim_app` 覆盖 |
+| `sim_app` | 场景/相机/杯子/机械臂 + 10Hz 真值；`/sim/place` 带 yaw、复位固定等满 4s；真值与物理由 L3 验证 |
 | L2 集成测试 | 4 个用例，双容器 + fake sim_app，跑通完整专家轨迹采集与数据集落盘 |
+| L3 集成测试 | 3 个用例，真 Isaac + 四节点容器 + recorder：专家 3/3 成功、真值在杯内、数据集可读 |
 | 镜像 | base / driver / camera / policy / recorder 五个都构建通过 |
 
 ### 已知未做（按优先级）
@@ -748,6 +768,8 @@ pi/
 4. **`poses/reset.json`**：仍不存在，`/arm/home` 跑不了。
 5. **`pi/policy` 镜像重建**：Dockerfile 已改成 `FROM alicia/base`，但现有镜像是旧的。
 6. **`ActionChunk.msg` 消息包**：现在 chunk 挤在 `Float64MultiArray` 里。
+7. **回灌慢**：两路 720p AV1 串行编码，每集约 38s（首集 ~77s）；可并行编码或换 NVENC，否则 20 条批采要 20 分钟。
+8. **渲染约 20fps**：每帧 RTX 固定开销约 28ms，改分辨率/关后处理收益有限；不影响数据时间轴，只拖长墙钟。
 
 ---
 

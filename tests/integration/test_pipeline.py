@@ -73,16 +73,28 @@ spawn:
   # 这组坐标是按 Alicia_D 的实际可达域反推的（基座系 -x 方向、z=0.18 时
   # 横向只能到 ±0.10）。原来的 cup (0.30,-0.26) 换算到基座系是侧向 0.26，
   # "移到杯口上方"必然 IK 无解——真机上这个杯子位置同样够不到。
-  cube: {{center: [0.33, -0.16, 0.0125], yaw_deg: 0}}
+  cube: {{center: [0.31, -0.08, 0.0125], yaw_deg: 0}}
   cup: {{center: [0.28, -0.02, 0.040], fixed: true}}
   randomization:
-    stage0: {{cube_x: 0.0, cube_y: 0.0, cube_yaw_deg: 0}}
+    stage0: {{cube_x: 0.0, cube_y: 0.0, cube_yaw_deg: 30}}
 
 expert:
   count: 2
   radius_m: 0.030
   rounds_per_position: 1
   trial_timeout_s: 12
+  # 专家轨迹：anchor ∈ {{cube, cube_top, cup}}，dz 是在该点之上的高度偏移。
+  # 抬升 0.08 / 撤离 0.04 是实测可达值（默认 0.15/0.10 超出可达域）。
+  # 先平移到抓取上方，再定点旋转到方块朝向（±30° 随机）。
+  sequence:
+    - {{anchor: cube_top, dz: 0.10, grip: 1.0, label: 移动到抓取上方}}
+    - {{anchor: cube_top, dz: 0.10, grip: 1.0, yaw: cube, label: 原地旋转对齐}}
+    - {{anchor: cube,     dz: 0.00, grip: 1.0, label: 下降到抓取位}}
+    - {{anchor: cube,     dz: 0.00, grip: 0.0, label: 闭合夹爪}}
+    - {{anchor: cube_top, dz: 0.08, grip: 0.0, label: 抬升}}
+    - {{anchor: cup,      dz: 0.04, grip: 0.0, label: 移到杯口上方}}
+    - {{anchor: cup,      dz: 0.04, grip: 1.0, label: 松开}}
+    - {{anchor: cup,      dz: 0.09, grip: 1.0, label: 撤离}}
 
 robot:
   dof: 6
@@ -300,9 +312,6 @@ def _start_driver() -> None:
         f"> {LOG_DIR}/node_orchestrator.log 2>&1 & "
         f"python3 ros2_ws/src/sim_expert/sim_expert.py --ros-args "
         f"-p task_file:={ART}/task_l2.yaml "
-        # 默认抬升 0.15m 会到 z=0.175、撤离再加 5cm 到 z=0.23，都超出可达域
-        # （实测 z=0.18 时侧向只能到 ±0.10）。这里压到 8cm / 4cm
-        f"-p grasp_lift_m:=0.08 -p release_m:=0.04 "
         f"> {LOG_DIR}/node_expert.log 2>&1 & "
         f"python3 ros2_ws/src/sim_bridge/sim_bridge.py --ros-args "
         f"-p sim_cmd_sock:={RUN_DIR}/sim_cmd.sock "

@@ -139,6 +139,13 @@ class FrameAligner:
         elif self.images:
             t_img = max(stamp for stamp, _ in self.images.values())
             images = self.images
+            # 两路相机不是同一拍：另一路还在回调队列里（关节回调会插在中间）。
+            # 不能判 stale——实际帧周期可能已经超过 tol_s，这里丢一次、之后
+            # last_emitted 又把迟到的另一路挡掉，等于整拍两张图全灭。等它到了
+            # 自然就是同 stamp；真掉一路时下一拍两路同时到达会自动恢复。
+            if len({stamp for stamp, _ in images.values()}) > 1:
+                self.pending = None
+                return None
         else:
             return None
 

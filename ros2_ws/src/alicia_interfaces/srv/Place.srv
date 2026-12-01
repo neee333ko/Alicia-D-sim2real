@@ -3,6 +3,9 @@
 float64 x
 float64 y
 float64 z
+# 方块绕世界 z 的朝向（弧度）。专家据此把夹爪转到与方块对齐的角度；
+# 给 0 表示摆正（立方体姿态不影响抓取以外的判定）。
+float64 yaw
 ---
 bool success
 string message

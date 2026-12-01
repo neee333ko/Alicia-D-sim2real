@@ -19,7 +19,7 @@ CMD_STRUCT = struct.Struct("<B7d7x")
 CMD_SIZE = CMD_STRUCT.size                  # 64
 CMD_JOINTS = 0x00                           # [q1..q6, gripper, 0]
 CMD_SETUP = 0x01                            # [cup_x, cup_y, cup_z, req_id, 0, 0, 0]
-CMD_PLACE = 0x02                            # [x, y, z, req_id, 0, 0, 0]
+CMD_PLACE = 0x02                            # [x, y, z, req_id, yaw, 0, 0]
 CMD_TYPES = (CMD_JOINTS, CMD_SETUP, CMD_PLACE)
 
 # ---- state 通道：sim_app -> bridge，24 字节头 + payload ---------------------
@@ -31,7 +31,7 @@ MAX_PAYLOAD = 16 * 1024 * 1024              # 和 bridge 侧一致，坏帧不�
 T_JOINTS = 1                                # '<' + 'd'*7
 T_IMAGE = 2                                 # '<II' + h*w*3 的 RGB
 T_INFO = 3                                  # '<' + 'd'*14  K(9) + D(5)
-T_OBJECT = 4                                # '<' + 'd'*8   cup(x,y,z,height) + cube(x,y,z,edge)
+T_OBJECT = 4                                # '<' + 'd'*9   cup(x,y,z,height) + cube(x,y,z,edge,yaw)
 T_PLACE_DONE = 5                            # '<dB3x'       req_id, success
 
 CAM_FRONT = 0
@@ -40,7 +40,7 @@ CAM_WRIST = 1
 JOINTS_STRUCT = struct.Struct("<7d")
 IMAGE_HDR_STRUCT = struct.Struct("<II")
 INFO_STRUCT = struct.Struct("<14d")
-OBJECT_STRUCT = struct.Struct("<8d")
+OBJECT_STRUCT = struct.Struct("<9d")
 PLACE_DONE_STRUCT = struct.Struct("<dB3x")
 
 
@@ -114,21 +114,23 @@ def frame_info(cam: int, K, D, stamp: float) -> bytes:
     return encode_frame(T_INFO, cam, payload, stamp)
 
 
-def frame_object(cup_xyz_height, cube_xyz_edge, stamp: float) -> bytes:
-    """type=4 物体真值帧：cup(x,y,z) + height，再接 cube(x,y,z) + edge。
+def frame_object(cup_xyz_height, cube_xyz_edge_yaw, stamp: float) -> bytes:
+    """type=4 物体真值帧：cup(x,y,z) + height，再接 cube(x,y,z) + edge + yaw。
 
-    两个约定别写反：
+    三个约定别写反：
     - cup 的 z 是**杯口中心高度**，不是杯体中心——detector 的 ground_truth
       判据直接拿它和方块 z 比"是否落进杯里"。
     - cube 的 z 是方块几何中心，不是底面。
-    两个点各 3 个数，后面紧跟各自尺度，一共 8 个 double。
+    - cube 的 yaw 是绕世界 z 轴的朝向（弧度），专家用它把夹爪转到与方块
+      对齐的角度；取不到姿态时给 0。
+    一共 9 个 double。
     """
     cup = [float(v) for v in cup_xyz_height]
-    cube = [float(v) for v in cube_xyz_edge]
+    cube = [float(v) for v in cube_xyz_edge_yaw]
     if len(cup) != 4:
         raise ValueError(f"cup 需要 xyz+height 共 4 个数，实际 {len(cup)}")
-    if len(cube) != 4:
-        raise ValueError(f"cube 需要 xyz+edge 共 4 个数，实际 {len(cube)}")
+    if len(cube) != 5:
+        raise ValueError(f"cube 需要 xyz+edge+yaw 共 5 个数，实际 {len(cube)}")
     payload = OBJECT_STRUCT.pack(*(cup + cube))
     return encode_frame(T_OBJECT, 0, payload, stamp)
 

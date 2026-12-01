@@ -79,9 +79,18 @@ def expert(monkeypatch):
     node.arrive_timeout = 0.05
     node.grip_hold = 0.05
     node.max_jump = 1.0
-    node.approach = 0.10
-    node.grasp_lift = 0.15
-    node.release_h = 0.10
+    # 轨迹现在来自 task.yaml 的 expert.sequence，这里用生产值
+    node.sequence = [
+        {"anchor": "cube_top", "dz": 0.10, "grip": 1.0, "label": "移动到抓取上方"},
+        {"anchor": "cube", "dz": 0.0, "grip": 1.0, "label": "下降到抓取位"},
+        {"anchor": "cube", "dz": 0.0, "grip": 0.0, "label": "闭合夹爪"},
+        {"anchor": "cube_top", "dz": 0.15, "grip": 0.0, "label": "抬升"},
+        {"anchor": "cup", "dz": 0.10, "grip": 0.0, "label": "移到杯口上方"},
+        {"anchor": "cup", "dz": 0.10, "grip": 1.0, "label": "松开"},
+        {"anchor": "cup", "dz": 0.15, "grip": 1.0, "label": "撤离"},
+    ]
+    node.flip = False
+    node.T_base_inv = np.eye(4)
     node.pos_noise = 0.0
     node.joint_noise = 0.0
     node.jitter = 0.0

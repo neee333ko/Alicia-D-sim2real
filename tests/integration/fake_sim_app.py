@@ -69,6 +69,7 @@ class FakePlant:
         self.cube_edge = float(cube_edge)
         # 方块初始位置只是占位，第一次 place 会覆盖
         self.cube = np.array([0.31, -0.08, cube_edge / 2.0])
+        self.cube_yaw = 0.0
         self.attached = False
         # 上一拍的夹爪状态：靠边沿判断「刚闭合」「刚张开」
         self._prev_gripper = 1.0
@@ -113,21 +114,23 @@ class FakePlant:
         self._prev_gripper = gripper
 
     # ------------------------------------------------------------ 场景操作
-    def place(self, x: float, y: float, z: float = 0.0) -> None:
+    def place(self, x: float, y: float, z: float = 0.0, yaw: float = 0.0) -> None:
         """摆方块 + 机械臂回零位，对应真机 /sim/place 的原子语义。
 
         z 传 0 表示「贴在桌面上」，用边长的一半兜底：orchestrator 一般会
-        把 task.yaml 里的 cube.center.z 原样传进来。
+        把 task.yaml 里的 cube.center.z 原样传进来。yaw 原样回给真值，
+        专家据此对齐夹爪朝向（假仿真不做物理，朝向只影响链路验证）。
         """
         cz = float(z) if float(z) > 0.0 else self.cube_edge / 2.0
         self.cube = np.array([float(x), float(y), cz])
+        self.cube_yaw = float(yaw)
         self.attached = False
         self.joints = HOME_Q.copy()
         self.gripper = 1.0
         self._prev_gripper = 1.0
         print(
-            f"[fake] place({float(x):.3f},{float(y):.3f},{float(z):.3f})"
-            f" -> cube={np.round(self.cube, 4).tolist()}",
+            f"[fake] place({float(x):.3f},{float(y):.3f},{float(z):.3f},"
+            f"yaw={float(yaw):.3f}) -> cube={np.round(self.cube, 4).tolist()}",
             flush=True,
         )
 
@@ -137,14 +140,20 @@ class FakePlant:
         self.cup_center_z = float(cup_z)
 
     def truth(self) -> tuple[list[float], list[float]]:
-        """按协议给真值：cup 的 z 是杯口高度，cube 的 z 是几何中心。"""
+        """按协议给真值：cup 的 z 是杯口高度，cube 的 z 是几何中心，末尾跟 yaw。"""
         cup = [
             self.cup_xy[0],
             self.cup_xy[1],
             self.cup_center_z + self.cup_height / 2.0,
             self.cup_height,
         ]
-        cube = [self.cube[0], self.cube[1], self.cube[2], self.cube_edge]
+        cube = [
+            self.cube[0],
+            self.cube[1],
+            self.cube[2],
+            self.cube_edge,
+            self.cube_yaw,
+        ]
         return cup, cube
 
     # ------------------------------------------------------------ 渲染
@@ -349,7 +358,8 @@ class FakeSimServer:
             self._ack(int(values[3]), True)
             return
         if kind == P.CMD_PLACE:
-            self.plant.place(values[0], values[1], values[2])
+            # values[4] 是方块朝向；旧调用方不传时为 0
+            self.plant.place(values[0], values[1], values[2], values[4])
             self._ack(int(values[3]), True)
 
     def _ack(self, req_id: int, success: bool) -> None:

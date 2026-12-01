@@ -10,3 +10,5 @@ float32 cup_height      # 杯高，detector/可视化用
 # 方块。pose 取几何中心。
 geometry_msgs/Point cube_pose
 float32 cube_edge_m     # 边长，用来算抓取高度和夹爪开口余量
+# 绕世界 z 的朝向（弧度）。专家据此把腕部转到与方块对齐的角度再下爪。
+float32 cube_yaw

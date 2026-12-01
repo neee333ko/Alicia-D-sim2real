@@ -29,6 +29,7 @@ import time
 
 import numpy as np
 import rclpy
+import yaml
 from alicia_interfaces.action import RunOnce
 from alicia_interfaces.msg import ObjectPose
 from rclpy.action import ActionServer, CancelResponse
@@ -42,12 +43,23 @@ from std_msgs.msg import Float64MultiArray, String
 JOINT_NAMES = ["Joint1", "Joint2", "Joint3", "Joint4", "Joint5", "Joint6"]
 
 
-def pose(x, y, z) -> np.ndarray:
-    """工具朝下的抓取位姿：z 轴指向世界 -Z，x 轴指 +X。"""
+def pose(x, y, z, yaw: float = 0.0) -> np.ndarray:
+    """工具朝下的抓取位姿：z 轴指向世界 -Z，x 轴指 +X 后再绕世界 z 转 yaw。
+
+    yaw 用来和方块朝向对齐：平行夹爪的两指要贴住方块侧面，方块转了多少，
+    腕部（主要是 J6）就跟着转多少。
+    """
+    c, s = math.cos(yaw), math.sin(yaw)
+    rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
     T = np.eye(4)
-    T[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    T[:3, :3] = rz @ np.diag([1.0, -1.0, -1.0])
     T[:3, 3] = [x, y, z]
     return T
+
+
+# 工具绕自身 z 轴（朝下）转 180°：平行夹爪两指互换，抓取效果完全等价，
+# 但 IK 会给出 J6 差 π 的另一组腕部解。
+RZ_PI = np.diag([-1.0, -1.0, 1.0])
 
 
 class SimExpert(Node):
@@ -57,15 +69,13 @@ class SimExpert(Node):
         self.declare_parameter("robot_version", "v5_6")
         self.declare_parameter("gripper_type", "50mm")
         self.declare_parameter("rate_hz", 30.0)
+        # 轨迹属于任务定义，写在 task.yaml 的 expert.sequence 里
+        self.declare_parameter("task_file", "")
         # 基座相对 world 的安装朝向。URDF 的零位 FK 是 tool0 在 x=-0.31，
         # 即"向前"是基座系 -x；而 task.yaml 的物体坐标写在 world 下（+x）。
         # 仿真里 scene.yaml 用 base_yaw_deg=180 把基座转过来，这里必须补上
         # 同一个旋转，否则 IK 目标全落在机械臂背后，每一个 keyframe 都无解。
         self.declare_parameter("base_yaw_deg", 180.0)
-        # 抓取/放置时的抬升量（相对方块顶面 / 杯口）
-        self.declare_parameter("approach_m", 0.10)
-        self.declare_parameter("grasp_lift_m", 0.15)
-        self.declare_parameter("release_m", 0.10)
         # 运动参数：专家要慢一点，动作干净
         self.declare_parameter("joint_speed_rad_s", 0.8)
         self.declare_parameter("arrive_tol_rad", 0.03)
@@ -82,9 +92,6 @@ class SimExpert(Node):
         p = self.get_parameter
         self.rate = float(p("rate_hz").value)
         self.dt = 1.0 / self.rate
-        self.approach = float(p("approach_m").value)
-        self.grasp_lift = float(p("grasp_lift_m").value)
-        self.release_h = float(p("release_m").value)
         self.speed = float(p("joint_speed_rad_s").value)
         self.tol = float(p("arrive_tol_rad").value)
         self.arrive_timeout = float(p("arrive_timeout_s").value)
@@ -93,6 +100,7 @@ class SimExpert(Node):
         self.pos_noise = float(p("pos_noise_m").value)
         self.joint_noise = float(p("joint_noise_rad").value)
         self.jitter = float(p("timing_jitter_s").value)
+        self.sequence = self._load_sequence(str(p("task_file").value))
 
         # ---- 运动学 --------------------------------------------------------
         from robocore.kinematics import forward_kinematics, inverse_kinematics
@@ -125,8 +133,10 @@ class SimExpert(Node):
         # ---- 状态 ----------------------------------------------------------
         self.joints: list[float] | None = None
         self.last_state_t = 0.0               # 上次收到 /joint_states 的时刻
+        self.flip = False                     # 本轮用哪支腕部解（见 _pick_flip）
         self.cube: tuple[float, float, float] | None = None   # 方块几何中心
         self.cube_edge: float | None = None                   # 方块边长
+        self.cube_yaw = 0.0                                   # 方块绕世界 z 的朝向（弧度）
         self.cup: tuple[float, float, float] | None = None    # 杯口中心
         self.cmd = None                      # 当前要发的 7 维命令
         self.busy = False
@@ -177,6 +187,7 @@ class SimExpert(Node):
         """收下杯子与方块真值。只在生成轨迹时读一次，运动中不再跟随物体。"""
         self.cube = (msg.cube_pose.x, msg.cube_pose.y, msg.cube_pose.z)
         self.cube_edge = float(msg.cube_edge_m)
+        self.cube_yaw = float(msg.cube_yaw)
         self.cup = (msg.cup_pose.x, msg.cup_pose.y, msg.cup_pose.z)
 
     def publish_cmd(self):
@@ -237,28 +248,86 @@ class SimExpert(Node):
 
     # ---------------------------------------------------------------- 轨迹
 
+    def _load_sequence(self, path: str) -> list[dict]:
+        """从 task.yaml 的 expert.sequence 读专家轨迹。
+
+        轨迹（先到哪、何时开合夹爪）是任务定义，不属于专家节点；节点只管
+        把 anchor 解析成位姿、算 IK、发指令。缺文件或缺字段直接抛异常，
+        让节点起不来——带着空轨迹静默跑只会录出无效示范。
+        """
+        if not path:
+            raise ValueError("sim_expert 需要 task_file（轨迹写在 expert.sequence）")
+        with open(path, encoding="utf-8") as f:
+            task = yaml.safe_load(f) or {}
+        seq = (task.get("expert") or {}).get("sequence")
+        if not seq:
+            raise ValueError(f"{path} 缺少 expert.sequence")
+        return [dict(step) for step in seq]
+
+    def _keyframes(
+        self,
+        cube: tuple[float, float, float],
+        cube_edge: float,
+        cup: tuple[float, float, float],
+    ) -> list[tuple[np.ndarray, float, str]]:
+        """把 expert.sequence 解析成 (工具位姿, 夹爪开度, 说明) 列表。
+
+        anchor 只认三个语义点：cube（方块中心）、cube_top（方块顶面）、
+        cup（杯子中心）；dz 是在该点之上的高度偏移（米）。
+
+        朝向：默认工具朝下（见 pose()）。某一步写 `yaw: cube` 表示用方块的
+        实测朝向，`yaw_deg: <数字>` 表示固定角度；一旦出现就对其后各步生效，
+        直到被下一个 yaw 覆盖——抓取姿态要一路带过抬升和搬运，中途回正会
+        把腕部拧回原来的角度。
+        """
+        anchors = {
+            "cube": cube,
+            "cube_top": (cube[0], cube[1], cube[2] + cube_edge / 2.0),
+            "cup": cup,
+        }
+        keys: list[tuple[np.ndarray, float, str]] = []
+        yaw = 0.0
+        for step in self.sequence:
+            if "yaw" in step:
+                spec = step["yaw"]
+                if spec == "cube":
+                    yaw = self.cube_yaw
+                else:
+                    yaw = float(spec)
+            elif "yaw_deg" in step:
+                yaw = math.radians(float(step["yaw_deg"]))
+            name = step.get("anchor")
+            if name not in anchors:
+                raise ValueError(
+                    f"expert.sequence 的 anchor 非法：{name!r}，"
+                    f"可选 {sorted(anchors)}"
+                )
+            ax, ay, az = anchors[name]
+            keys.append(
+                (
+                    pose(ax, ay, az + float(step.get("dz", 0.0)), yaw),
+                    float(step.get("grip", 1.0)),
+                    str(step.get("label", name)),
+                )
+            )
+        return keys
+
     def _run_sequence(self):
         assert self.cube is not None and self.joints is not None
         assert self.cup is not None and self.cube_edge is not None
-        cx, cy, cz = self.cube
-        cup_x, cup_y, cup_z = self.cup
-        # 抬升量从方块顶面算，而不是中心：避免夹爪贴着桌面闭合
-        top = cz + self.cube_edge / 2.0
 
-        # 抓取点稍微随机偏移，避免 200 条数据全是同一个位置
-        cx += self.rng.normal(0, self.pos_noise)
-        cy += self.rng.normal(0, self.pos_noise)
+        # 抓取点稍微随机偏移，避免 200 条数据全是同一个位置。只偏移 xy，
+        # 高度由 sequence 的 anchor/dz 决定。
+        cube = (
+            self.cube[0] + self.rng.normal(0, self.pos_noise),
+            self.cube[1] + self.rng.normal(0, self.pos_noise),
+            self.cube[2],
+        )
+        keys = self._keyframes(cube, self.cube_edge, self.cup)
 
-        # 一个 keyframe = (4x4 工具位姿 或 None, 夹爪开度, 说明)
-        keys = [
-            (pose(cx, cy, top + self.approach), 1.0, "移动到抓取上方"),
-            (pose(cx, cy, cz), 1.0, "下降到抓取位"),
-            (pose(cx, cy, cz), 0.0, "闭合夹爪"),
-            (pose(cx, cy, top + self.grasp_lift), 0.0, "抬升"),
-            (pose(cup_x, cup_y, cup_z + self.release_h), 0.0, "移到杯口上方"),
-            (pose(cup_x, cup_y, cup_z + self.release_h), 1.0, "松开"),
-            (pose(cup_x, cup_y, cup_z + self.release_h + 0.05), 1.0, "撤离"),
-        ]
+        # 腕部支路一次定好、整段沿用：两支对平行夹爪等价，但选远端那支
+        # 会让开头的插值从零位扫半圈。
+        self.flip = self._pick_flip(keys[0][0], list(self.joints))
 
         prev_grip = None
         total = len(keys)
@@ -296,7 +365,39 @@ class SimExpert(Node):
         self.cmd = list(self.joints) + [1.0]
         return {"success": True, "reason": "done"}
 
+    def _pick_flip(self, T_target, q0) -> bool:
+        """定本轮用哪支腕部解：两种姿态对平行夹爪等价，取离当前关节角近的。
+
+        默认解可能落在 J6 差 π 的远端分支，从零位插值过去会扫出半圈
+        （实测 J6 0→-3.07 rad）。支路必须整段统一——只改第一段的话，
+        第二段的目标姿态又会把腕部拧回去。
+        """
+        best_flip, best_cost = False, None
+        for flip in (False, True):
+            T = T_target.copy()
+            if flip:
+                T[:3, :3] = T[:3, :3] @ RZ_PI
+            res = self.ik(
+                self.model,
+                self.T_base_inv @ T,
+                q0,
+                method="dls",
+                multi_start=4,
+                random_seed=0,
+            )
+            if not res.get("success"):
+                continue
+            q = [float(v) for v in res["q"]]
+            cost = max(abs(a - b) for a, b in zip(q, q0))
+            if best_cost is None or cost < best_cost:
+                best_flip, best_cost = flip, cost
+        return best_flip
+
     def _solve_ik(self, T_target, q0, check_jump: bool = True):
+        # 腕部支路在本轮开始时已定好，前后所有 keyframe 都要用同一支
+        T_target = T_target.copy()
+        if self.flip:
+            T_target[:3, :3] = T_target[:3, :3] @ RZ_PI
         # 目标位姿是 world 下的，IK 只认基座系。两者差一个 base_yaw 旋转，
         # 不转的话 +x 的目标会落到机械臂背后，全部无解。
         T_local = self.T_base_inv @ T_target
@@ -351,8 +452,10 @@ class SimExpert(Node):
                 return False
             # 断流时 self.joints 会冻在旧值，err 可能恰好很小而被误判到位，
             # 结果是录到一条"机械臂没动"的假示范。所以先确认反馈还在更新。
-            if time.monotonic() - self.last_state_t > 0.2:
-                self.get_logger().error("超过 0.2s 没收到 /joint_states，无法确认到位")
+            # 0.5s 而不是 0.2s：主循环受渲染限制只有 ~15Hz，负载高时关节
+            # 间隔会到 100~160ms，200ms 门槛会把正常抖动误判成断流。
+            if time.monotonic() - self.last_state_t > 0.5:
+                self.get_logger().error("超过 0.5s 没收到 /joint_states，无法确认到位")
                 return False
             err = max(abs(a - b) for a, b in zip(self.joints, q_target))
             if err <= self.tol:

@@ -345,6 +345,19 @@ def run(cfg: dict, app) -> None:
 
     physics_dt = 1.0 / float(cfg["sim"]["physics_hz"])
     render_period = 1.0 / float(cfg["sim"]["render_hz"])
+    # 每出一次图走几个物理步。渲染一帧固定要 26ms 左右（两路 720p 的 RTX
+    # 开销，降分辨率也没用），一轮只走一步的话物理时间只有墙钟的 0.43 倍，
+    # 且一帧只覆盖 16.7ms 物理时间、与 dataset 的 30fps（33.3ms/帧）差一倍
+    # ——recorder 的 action 是「下一拍 state」，帧间隔就是物理时间间隔。
+    # 固定 60/30 = 2 步/帧后，一帧正好 1/30s 物理时间，fps: 30 精确成立。
+    steps_per_render = max(
+        1,
+        int(
+            round(
+                float(cfg["sim"]["physics_hz"]) / float(cfg["sim"]["render_hz"])
+            )
+        ),
+    )
     info_period = 1.0
     object_period = 0.1
     settle_tol = float(cfg["place"]["settle_tol_rad"])
@@ -357,11 +370,23 @@ def run(cfg: dict, app) -> None:
     next_info = 0.0
     next_object = 0.0
     next_log = 0.0
+    # 1Hz 诊断：实际出图帧数。render_hz 是目标值，渲染吃满 GPU 时真实帧率
+    # 会掉下来，而下游（bridge/recorder）只能收到多少拿多少，所以先量这里。
+    n_render = 0
+    # 同窗口内的耗时累加（毫秒），用来区分是 PhysX 还是 RTX 拖慢了循环
+    t_step_ms = 0.0
+    t_render_ms = 0.0
+    n_loop = 0
+    t_send_ms = 0.0
 
     try:
         while app.is_running():
-            sc.step()
+            t0 = time.monotonic()
+            n_loop += 1
+            for _ in range(steps_per_render):
+                sc.step()
             now = time.monotonic()
+            t_step_ms += (now - t0) * 1000.0
 
             # ---- 收尾上一轮请求 ------------------------------------------
             if pending is not None:
@@ -370,15 +395,16 @@ def run(cfg: dict, app) -> None:
                 else:
                     if sc.home_error() > settle_tol:
                         pending["hold_since"] = None
-                        done, ok = False, False
                     elif pending["hold_since"] is None:
                         pending["hold_since"] = now
-                        done, ok = False, False
-                    else:
-                        done = now - pending["hold_since"] >= settle_hold
-                        ok = done
-                    if not done and now >= pending["deadline"]:
-                        done, ok = True, False
+                    # 固定等满 home_timeout_s 再收尾，不因"已稳住"提前返回：
+                    # 复位阶段耗时因此可预期，批采节奏不受臂的实际收敛速度影响。
+                    done = now >= pending["deadline"]
+                    ok = (
+                        done
+                        and pending["hold_since"] is not None
+                        and now - pending["hold_since"] >= settle_hold
+                    )
 
                 if done:
                     stamp = time.time()
@@ -401,7 +427,8 @@ def run(cfg: dict, app) -> None:
                     sc.set_cup_pose(values[:3])
                     pending = {"kind": "setup", "rid": int(values[3])}
                 elif kind == protocol.CMD_PLACE:
-                    sc.set_cube_pose(values[:3])
+                    # values[4] 是方块朝向（弧度），0 表示摆正；旧调用方不传就是 0
+                    sc.set_cube_pose(values[:3], float(values[4]))
                     sc.command_home()
                     pending = {
                         "kind": "place",
@@ -418,10 +445,15 @@ def run(cfg: dict, app) -> None:
                 next_info = now + info_period
 
             if now >= next_render:
+                t_r = time.monotonic()
                 front, wrist = sc.render_all()
+                t_render_ms += (time.monotonic() - t_r) * 1000.0
                 stamp = time.time()
+                t_s = time.monotonic()
                 server.send(protocol.frame_image(protocol.CAM_FRONT, front, stamp))
                 server.send(protocol.frame_image(protocol.CAM_WRIST, wrist, stamp))
+                t_send_ms += (time.monotonic() - t_s) * 1000.0
+                n_render += 1
                 next_render = now + render_period
 
             # ---- 周期真值 ------------------------------------------------
@@ -441,13 +473,22 @@ def run(cfg: dict, app) -> None:
                 q = sc.read_joint_state()
                 q_txt = " ".join(f"{float(v):+.3f}" for v in q)
                 print(
-                    f"[sim_app] q(rad)=[{q_txt}] home_err={sc.home_error():.4f}",
+                    f"[sim_app] q(rad)=[{q_txt}] home_err={sc.home_error():.4f} "
+                    f"loop={n_loop}/s img={n_render}/s "
+                    f"step={t_step_ms / max(n_loop, 1):.1f}ms "
+                    f"render={t_render_ms / max(n_render, 1):.1f}ms "
+                    f"send={t_send_ms / max(n_render, 1):.1f}ms",
                     flush=True,
                 )
+                n_render = 0
+                n_loop = 0
+                t_step_ms = 0.0
+                t_render_ms = 0.0
+                t_send_ms = 0.0
                 next_log = now + 1.0
 
             # ---- 节流 ----------------------------------------------------
-            next_tick += physics_dt
+            next_tick += steps_per_render * physics_dt
             delay = next_tick - time.monotonic()
             if delay > 0.0:
                 time.sleep(delay)
@@ -455,6 +496,46 @@ def run(cfg: dict, app) -> None:
                 next_tick = time.monotonic()
     finally:
         server.stop()
+
+
+def apply_low_cost_render_settings() -> None:
+    """关掉对任务精度不关键、但每帧都要付全屏后处理代价的开关。
+
+    实测两路 1280x720 只有 26fps（目标 30），瓶颈是后处理而不是几何量：
+    场景里只有桌面、方块、杯子和机械臂。阴影/AO/反射/间接光在采集数据
+    里只影响观感，不影响抓取判定（判定走物理真值），所以先全关；抗锯齿
+    也从默认档改成 Off，边缘会有点锯齿，先确认帧率收益再决定留不留。
+
+    carb 设置没有统一的校验接口，写错键名不会报错——日志里把实际读回的
+    值打出来，免得“以为关了其实没生效”。
+    """
+    import carb
+
+    s = carb.settings.get_settings()
+    for key in (
+        "/rtx/shadows/enable",
+        "/rtx/ambientOcclusion/enabled",
+        "/rtx/reflections/enabled",
+        "/rtx/indirectDiffuse/enabled",
+        "/rtx/translucency/enabled",
+        # 默认就是关的，显式写一遍防止某些启动参数把它打开
+        "/rtx/pathtracing/enabled",
+        "/rtx/post/dlss/enabled",
+    ):
+        s.set_bool(key, False)
+    # 0=Off 1=FXAA 2=DLSS 3=TAA 4=DLAA
+    s.set_int("/rtx/raytracing/antiAliasing", 0)
+
+    readback = " ".join(
+        f"{k.rsplit('/', 1)[-1]}={s.get(k)}"
+        for k in (
+            "/rtx/shadows/enable",
+            "/rtx/ambientOcclusion/enabled",
+            "/rtx/raytracing/antiAliasing",
+            "/rtx/post/dlss/enabled",
+        )
+    )
+    print(f"[sim_app] 渲染设置：{readback}", flush=True)
 
 
 def main() -> None:
@@ -485,6 +566,7 @@ def main() -> None:
     args.enable_cameras = True
 
     launcher = AppLauncher(args)
+    apply_low_cost_render_settings()
     try:
         import scene as scene_mod
 

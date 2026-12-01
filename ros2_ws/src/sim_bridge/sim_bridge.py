@@ -223,7 +223,10 @@ class SimBridge(Node):
     def _on_place(self, req, resp):
         """摆方块 + 机械臂回零位。success=true 表示 sim_app 确认两者都已完成。"""
         resp.success, resp.message = self._request(
-            CMD_PLACE, [float(req.x), float(req.y), float(req.z), 0.0, 0.0, 0.0, 0.0], "摆放"
+            CMD_PLACE,
+            # 索引 3 由 _request 填 req_id，索引 4 是方块朝向 yaw
+            [float(req.x), float(req.y), float(req.z), 0.0, float(req.yaw), 0.0, 0.0],
+            "摆放",
         )
         return resp
 
@@ -431,9 +434,12 @@ class SimBridge(Node):
         self.n_frames[T_INFO] += 1
 
     def _on_object(self, payload: bytes, stamp: float):
-        if len(payload) != 8 * 8:
+        if len(payload) != 9 * 8:
             return
-        cup_x, cup_y, cup_z, cup_h, cube_x, cube_y, cube_z, edge = struct.unpack("<8d", payload)
+        (
+            cup_x, cup_y, cup_z, cup_h,
+            cube_x, cube_y, cube_z, edge, cube_yaw,
+        ) = struct.unpack("<9d", payload)
         msg = ObjectPose()
         msg.header.stamp = _to_ros_time(stamp)
         # TODO: 现在没有 world→base_link 的 TF，下游要用 tf2 变换会失败。
@@ -447,6 +453,7 @@ class SimBridge(Node):
         msg.cube_pose.y = cube_y
         msg.cube_pose.z = cube_z
         msg.cube_edge_m = edge
+        msg.cube_yaw = cube_yaw
         self.pub_object.publish(msg)
         self.n_frames[T_OBJECT] += 1
 

@@ -19,7 +19,11 @@ socket:
 # ---------- 仿真节奏 ----------
 sim:
   device: cuda:0          # 多人共用的卡上跑不动时改成 cpu，先保证能起
-  physics_hz: 60          # 物理步长，PD 位置控制的稳定性和它直接相关
+  # 60Hz 积分 + 30Hz 出图：主循环每轮走 2 个物理步再渲染，一帧正好
+  # 33.3ms 物理时间，与 dataset 的 fps: 30 对齐。步长必须保持 16.7ms——
+  # 直接把 physics_hz 设成 30 会让积分步长变粗，PhysX 按步长钳制 drive
+  # 增益，实测重力下垂从 0.002 涨到 0.025 rad。
+  physics_hz: 60
   render_hz: 30           # 相机出图频率，和全链路 30Hz 对齐
   state_queue: 256        # state 通道待发帧上限；满了先丢图像，不丢关节/真值
 
@@ -45,16 +49,17 @@ robot:
 
   # 夹爪：ROS 侧 0~1 归一化，这里给出每个物理关节在 0 / 1 两端的位置。
   # 两个手指是独立 prismatic 关节（不是 mimic），方向相反，必须一起下发。
+  # 注意方向：URDF 里 LGripper 限位 [0, 0.025]、RGripper [-0.025, 0]，
+  # 位移越大两指越靠拢——0.025 是合拢、0 才是张开，别按字面写反。
   gripper:
     joints:
-      - {name: LGripper, open: 0.025, close: 0.0}
-      - {name: RGripper, open: -0.025, close: 0.0}
+      - {name: LGripper, open: 0.0, close: 0.025}
+      - {name: RGripper, open: 0.0, close: -0.025}
 
   # 6 个关节的复位角（弧度）。文件不存在时用全零并打一条警告
   home_pose_file: poses/reset.json
 
-  # drive 已在 create_robot 里改成 force 类型，这里的 stiffness 就是
-  # N·m/rad：肩部重力力矩约 6 N·m、允许 0.02 rad 稳态误差 → 600 足够；
+  # drive 已在 create_robot 里改成 force 类型，这里的 stiffness 就是 N·m/rad。
   # 夹爪行程只有 25 mm、要夹住方块，刚度取 400。
   actuators:
     arm: {stiffness: 1200.0, damping: 120.0, effort_limit: 30.0}
@@ -117,6 +122,6 @@ camera:
 
 # ---------- place 的收尾判定 ----------
 place:
-  home_timeout_s: 4.0     # 回零位最多等这么久，超时按失败回 type=5
+  home_timeout_s: 4.0     # 固定等满这么久再收尾（不提前放行），没稳住按失败回 type=5
   settle_tol_rad: 0.05    # 6 个关节都在这个误差内才算稳住（留出重力下垂余量）
   settle_hold_s: 0.20     # 稳住要持续这么久，避免在过零点上误判
