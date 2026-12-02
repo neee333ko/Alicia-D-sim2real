@@ -20,7 +20,7 @@
 | 首要投入 | 渲染真实性 | **评测无人化** | 数据端能无限堆，评测端是人的时间锁死的 |
 | 存储路径 | `~/datasets/` | **全部在 `pi/` 下** | 数据和工程文件只放一处 |
 | 判定方式 | 未定 | **只用视觉，真机仿真同一套** | 仿真读真值会和真机不可比 |
-| 时序 | 写在 policy 里 | **拆出 `action_executor`** | 换模型不影响执行策略 |
+| 时序 | 写在 policy 里 | **并入 `policy_node`** | 策略自己按 30Hz 驱动执行，orchestrator 只发一次 Action |
 | 频率 | 未定 | **全链路 30Hz**（仿真物理 60Hz，每张渲染帧走 2 个物理步） | 相机/关节/动作必须同一个 fps |
 
 实现过程中对本方案的修订（2026-11-12 ~ 11-16）：
@@ -64,8 +64,7 @@
 2080（机械臂 + 两个相机）                          3090（6×RTX 3090，无显示器）
 ├── driver_node       串口 → SDK                  ├── sim_app    Isaac Lab（py3.11）
 ├── camera_node       图像 + 内参                 │              ↕ unix socket
-├── action_executor   30Hz 派发 + 请求 chunk      └── sim_bridge ROS 话题（py3.10，容器）
-├── policy_node       ACT / SmolVLA 推理
+├── policy_node       ACT / SmolVLA 推理 + 30Hz 执行  └── sim_bridge ROS 话题（py3.10，容器）
 ├── success_detector  成功判定
 ├── recorder_node     写 LeRobot 数据集
 └── orchestrator       评测编排
@@ -81,7 +80,7 @@
 - `driver_node` 是**唯一**允许 `import` SDK 的地方。任何其他节点里出现 SDK 调用，一进仿真就废
 - `recorder_node` 独立订阅，驱动/相机异常不影响已录制数据
 - `success_detector` 自动判定，`orchestrator` 编排整轮评测，无需人工
-- `/joint_commands` 只有一个主动发布者：策略模式是 `action_executor`，专家模式是 `sim_expert`，两者不并存；`policy_node` 只产 chunk，不管时序
+- `/joint_commands` 只有一个主动发布者：策略模式是 `policy_node`（收到 `/policy/run_once` goal 后自己按 30Hz 发），专家模式是 `sim_expert`，两者不并存
 - 判定由 `judge` 选：仿真数据生成用 `ground_truth`，跨环境比较统一用 `vision`（见 4.4）
 
 ### 2.3 设计原则
@@ -144,8 +143,7 @@ sudo apt install -y ros-humble-desktop python3-colcon-common-extensions python3-
 |---|---|---|---|
 | `driver_node` | 2080 | `alicia/driver:1.0` | ✅ 已实现。dry_run 验证了限位/限速/NaN/看门狗；真机未接 |
 | `camera_node` | 2080 | `alicia/camera:1.0` | ✅ 用官方 `v4l2_camera` + launch + 参数，没写自研节点；未在真机跑 |
-| `action_executor` | 2080 | `alicia/base:1.0` | ✅ 已实现，假机械臂验证过 30Hz 派发和重连 |
-| `policy_node` | 2080 | `alicia/policy:1.0` | ✅ 已实现；没有真 checkpoint，没跑通过一次完整推理 |
+| `policy_node` | 2080 | `alicia/policy:1.0` | ✅ 推理 + 30Hz 执行合并：`/policy/run_once` Action、`/policy/status`、chunk 队列与延迟对齐；没有真 checkpoint，未跑通过完整推理 |
 | `success_detector` | 2080 | `alicia/base:1.0` | ✅ 已实现 `vision` / `ground_truth` 两种判据与 `/detector/status`；合成图像验证过成功/超时路径 |
 | `sim_bridge` | 3090 | `alicia/base:1.0` | ✅ 已实现 `/sim/setup`、`/sim/place`、`ObjectPose` 发布、`/sim/status`；假 sim_app 验证过协议和断线重连，真 Isaac 由 L3 验证 |
 | `sim_expert` | 3090 | `alicia/driver:1.0` | ✅ action server + `/expert/status`；轨迹由 `/object/pose` 真值生成，容器内 27 例通过 |
@@ -163,11 +161,8 @@ sudo apt install -y ros-humble-desktop python3-colcon-common-extensions python3-
 
 | 话题 | 类型 | 发布者 | 订阅者 |
 |---|---|---|---|
-| `/joint_states` | `sensor_msgs/JointState`（6 关节 + 夹爪） | driver_node / sim_bridge | policy、executor、detector、recorder、sim_expert（闭环等到位） |
-| `/joint_commands` | `std_msgs/Float64MultiArray`（7 维） | **action_executor** / sim_expert | driver_node / sim_bridge |
-| `/policy/infer_request` | `std_msgs/Empty`（reliable, depth 1） | action_executor | policy_node |
-| `/policy/action_chunk` | `std_msgs/Float64MultiArray`（`[stamp, n, 7×n]`，reliable + volatile + depth 1） | policy_node | action_executor |
-| `/exec/status` | `std_msgs/String`（JSON，5Hz） | action_executor | 人 / recorder（可选） |
+| `/joint_states` | `sensor_msgs/JointState`（6 关节 + 夹爪） | driver_node / sim_bridge | policy、detector、recorder、sim_expert（闭环等到位） |
+| `/joint_commands` | `std_msgs/Float64MultiArray`（7 维） | **policy_node** / sim_expert | driver_node / sim_bridge |
 | `/camera/front/image_raw` | `sensor_msgs/Image`（rgb8，best_effort） | camera_node / sim_bridge | policy、detector、recorder |
 | `/camera/front/camera_info` | `sensor_msgs/CameraInfo` | 同上 | policy、recorder |
 | `/camera/wrist/image_raw` | `sensor_msgs/Image` | 同上 | policy、recorder |
@@ -177,6 +172,7 @@ sudo apt install -y ros-humble-desktop python3-colcon-common-extensions python3-
 | `/object/pose` | `alicia_interfaces/ObjectPose`（仿真真值：杯口中心、杯高、方块中心、边长、方块 yaw） | sim_bridge | sim_expert、detector（`ground_truth` 判据；`vision` 模式下不读） |
 | `/sim/status` | `std_msgs/String`（JSON，5Hz，transient_local） | sim_bridge | orchestrator |
 | `/expert/status` | `std_msgs/String`（JSON，5Hz，transient_local） | sim_expert | orchestrator |
+| `/policy/status` | `std_msgs/String`（JSON，5Hz） | policy_node | orchestrator（评测就绪检查） |
 | `/detector/status` | `std_msgs/String`（JSON，5Hz，transient_local） | success_detector | orchestrator |
 | `/orch/result` | `std_msgs/String`（JSON，每次试次一条，带 id；**唯一结论出口**） | success_detector | orchestrator、recorder |
 | `/tf`、`/tf_static` | `tf2_msgs/TFMessage` | robot_state_publisher / sim_bridge | rviz |
@@ -187,12 +183,13 @@ sudo apt install -y ros-humble-desktop python3-colcon-common-extensions python3-
 | 服务 | 类型 | 提供方 | 状态 |
 |---|---|---|---|
 | `/arm/home` | `std_srvs/Trigger` | driver_node | ✅ 开始动就返回，不等到位。sim_bridge 不提供，仿真侧的复位并入 `/sim/place` |
-| `/exec/start` / `/exec/stop` | `std_srvs/Trigger` | action_executor | ✅ |
+| `/exec/start` / `/exec/stop` | — | — | ❌ 已删除，执行并入 `policy_node` 的 `/policy/run_once` |
 | `/record/start` / `/record/stop` | — | recorder_node | ❌ 已删除，改由 `/orch/trial` 的 begin/end 驱动 |
 | `/orch/start` / `/orch/stop` / `/orch/abort` | `std_srvs/Trigger` | orchestrator | ✅ 已实现 |
 | `/sim/setup` | 自定义 `Setup.srv`（cup_x/cup_y/cup_z） | sim_bridge | ✅ 已实现（转发 `CMD_SETUP`），sim_app 侧按坐标重摆杯子 |
 | `/sim/place` | 自定义 `Place.srv`（x/y/z/yaw） | sim_bridge | ✅ bridge 侧已实现（转发 `CMD_PLACE`）；一次完成「摆方块（含朝向）+ 机械臂复位」，复位固定等满 4s，原子返回 |
 | `/expert/run_once` | action `RunOnce` | sim_expert | ✅ 已实现，goal `{id}`、feedback `{phase, progress}`、result `{success, message, duration_s}` |
+| `/policy/run_once` | action `RunOnce` | policy_node | ✅ 一个 goal 一个试次：收到后按 30Hz 发 `/joint_commands`，cancel 即停；任务成败以 detector 为准 |
 
 自定义消息在 `alicia_interfaces`：
 
@@ -207,7 +204,7 @@ sudo apt install -y ros-humble-desktop python3-colcon-common-extensions python3-
 ### 4.4 约定
 
 - **7 维** = 6 关节弧度 + 夹爪。夹爪在 ROS 侧统一 0~1，映射到 SDK 角度在 `driver_node` 内部完成。数据集、策略输出、驱动三处必须一致，中间用 0~100 就全错且不报错。
-- **chunk 编码**（临时，没有 msg 包）：`data[0]` = 观测时刻（ROS 时钟秒），`data[1]` = chunk 步数 n，`data[2:]` = n×7 行优先。以后建 `ActionChunk.msg` 换掉。
+- **chunk 不再走话题**：`policy_node` 推理完直接把整段动作装进自己的控制队列，按 `k = (观测滞后 + 推理耗时) / DT` 跳过已经过时的步数，再从第 k 步开始按 30Hz 消费。
 - **`success_detector` 有两种判定模式**（配置 `judge`）：`vision` 读图像（真机用），`ground_truth` 读 `/object/pose` 三维坐标（只能仿真用）。
   - `ground_truth` 是唯一能真正区分"在杯里"和"悬在杯口上方"的判据——单目做不到。适合仿真数据生成和仿真内评测。
   - **跨环境比较时必须都用 `vision`**：A/B 对照里如果仿真用真值、真机用视觉，两个成功率不是同一个量，差异会被误读成 sim2real 差距。
@@ -215,9 +212,9 @@ sudo apt install -y ros-humble-desktop python3-colcon-common-extensions python3-
 - **`/orch/trial` 决定"什么时候判"**（试次级）。v1 只有一个任务，没有任务级指令话题；判据由 `calib/detector.yaml` 的 `judge` 选。
 - **结论只有一个出口**：`/orch/result`。不再提供布尔版的 `/eval/success`，也没有 `/detector/condition`——多个话题表达同一件事，迟早有人给它们统计出两个数。
 - **`/arm/home` 是"开始动"不是"已到位"**（只有 driver_node 提供；仿真侧复位并入 `/sim/place`）。调用方要自己轮询 `/joint_states` 等它到位。
-- **时间戳一律用 ROS 时钟**（`get_clock().now()`），不用 `time.time()`。chunk 的 stamp 来自相机/仿真的 `header.stamp`，`action_executor` 也用同一个源比较。混用会让 chunk 全被判过期，表现是"策略在推理但机械臂不动"。唯一例外是 `/{node}/status` 的 `stamp`：它用墙钟 `time.time()`，因为 orchestrator 也是用 `time.time()` 算年龄；跟 ROS 时钟混用会在仿真的 `/clock` 停住时把所有节点判成失联。
+- **时间戳一律用 ROS 时钟**（`get_clock().now()`），不用 `time.time()`。观测 stamp 来自相机/仿真的 `header.stamp`，`policy_node` 用同一个源算「观测滞后 + 推理耗时」，决定 chunk 从第几步开始消费。唯一例外是 `/{node}/status` 的 `stamp`：它用墙钟 `time.time()`，因为 orchestrator 也是用 `time.time()` 算年龄；跟 ROS 时钟混用会在仿真的 `/clock` 停住时把所有节点判成失联。
 - **所有消息必须填 `header.stamp`**（采集时刻，不是发布时刻）。
-- **policy_node 观测对齐**：三路各缓存 5 帧，以最新图像为锚，关节状态取离锚点最近的一帧，相差 ≤ 一帧（33ms）即同一时刻；找不到就跳过，由 executor 在 150ms 后重发。
+- **policy_node 观测对齐**：三路各缓存 5 帧，以最新图像为锚，关节状态取离锚点最近的一帧，相差 ≤ 一帧（33ms）即同一时刻；找不到就跳过这次推理，下一拍再要。
 - **录制对齐（recorder）**：以图像 `stamp` 为采样时刻；`/joint_states` 滚动保留最近 0.3s，取满足 `state[i] <= t_img <= state[i+1]` 的相邻对，左邻当 `observation.state`、右邻当 `action`。两路图像 `stamp` 不一致时**先等另一路**（不推进水位、不计丢帧）——`try_frame` 也会被关节回调触发，不这样做会把一整拍两张图都丢掉；真正迟到超过 50ms 才判不同步丢弃。图像比最新 state 还新时先暂存，等 state 到齐再出帧。`action` 取下一时刻实际位置而不是 `/joint_commands`，真机拖动示教与仿真同分布。
 - **给 `uint8[]` 字段赋值必须用 `array.array("B", data)`，不能直接赋 `bytes`**。rclpy 会对 `bytes` 做逐元素校验，921KB 从 3000+ fps 掉到 6.6 fps，而且不报错。
 - **图像 QoS 用 best_effort**：丢一帧不影响策略，reliable 会在丢包时把相机节点堵住。
@@ -233,14 +230,11 @@ driver_node:
   joint_limits_deg: "-157.5,157.5,-90,90,-44.7,180,-159.9,159.9,-90,90,-180,180"
   reset_pose_file: poses/reset.json
 
-action_executor:
-  control_hz: 30              # 必须等于 driver 的 rate_hz 和训练 fps
-  request_lead_s: 0.2         # 下一段 chunk 提前多久要
-  request_timeout_s: 0.15     # 请求没回应多久重发
-  chunk_max_age_s: 0.3        # 过期 chunk 直接丢
-  hold_timeout_s: 1.0         # 队列空了保持多久
-
 policy_node:
+  control_hz: 30              # 必须等于 driver 的 rate_hz 和训练 fps
+  request_lead_s: 0.12        # 下一段 chunk 提前多久要
+  request_timeout_s: 0.5      # 请求没回应多久重发
+  hold_timeout_s: 0.2         # 队列空了保持最后一个动作多久
   policy_path: ".../checkpoints/act_v1"
   policy_type: act            # act | smolvla | pi0
   device: cuda
@@ -275,8 +269,6 @@ sim_expert:                   # task.yaml 的 expert 段
 |---|---|---|---|
 | 图像 / 掩码 | best_effort | volatile | 5 |
 | `/joint_states`、`/joint_commands`、`/object/pose` | reliable | volatile | 5~10 |
-| `/policy/action_chunk` | reliable | volatile | 1 |
-| `/policy/infer_request` | reliable | volatile | 1 |
 | `/orch/trial` | reliable | **transient_local** | 10 |
 | `/{node}/status` | reliable | **transient_local** | 1 |
 
@@ -711,8 +703,7 @@ pi/
 ├── ros2_ws/src/
 │   ├── alicia_d_driver/driver_node.py
 │   ├── alicia_d_cameras/{launch/bringup.launch.py, config/cameras.yaml}
-│   ├── action_executor/action_executor.py
-│   ├── act_policy_node/policy_node.py
+│   ├── policy_node/policy_node.py          # 推理 + 30Hz 执行（RunOnce action）
 │   ├── success_detector/success_detector.py
 │   ├── sim_bridge/sim_bridge.py
 │   ├── sim_expert/sim_expert.py            # 脚本专家，RunOnce action
@@ -747,8 +738,7 @@ pi/
 | 组件 | 验证到什么程度 |
 |---|---|
 | `driver_node` | dry_run：限位、速度限幅、NaN 拦截、看门狗、`/arm/home` 流程 |
-| `action_executor` | 假机械臂：30Hz 派发、按时间请求 chunk、时间戳对齐、断线重连 |
-| `policy_node` | 未跑通（没有真 checkpoint）；接口和观测对齐逻辑写完 |
+| `policy_node` | 30Hz 控制循环 + `/policy/run_once` + `/policy/status` + 延迟对齐（观测滞后 + 推理耗时 → 起始步 k）；未跑通（没有真 checkpoint） |
 | `success_detector` | 合成图像：成功路径 2.1s 出结果，超时/手动结束路径；`ground_truth` 判据已由 L3 真值验证 |
 | `sim_bridge` | 协议往返、关节/图像吞吐、断线重连；`/sim/setup`、`/sim/place`（含 yaw）、`ObjectPose`、`/sim/status` 均由 L2/L3 运行验证 |
 | 相机启动 | launch + 参数 + udev + 标定模板，未接真机 |

@@ -56,6 +56,57 @@ from alicia_interfaces.action import RunOnce
 from alicia_interfaces.srv import Place, Setup
 
 
+def build_eval_trials(task: dict, rng: random.Random) -> list[dict]:
+    """把 eval 配置展开成有序的评测试次清单。
+
+    stage0/1/2 各跑 trials_per_variant 次，位置在 spawn.cube.center 周围按
+    该 stage 的半宽随机，朝向按该 stage 的 cube_yaw_deg 随机。stage0 半宽
+    和朝向幅度都为 0，等价于固定位姿——这正是要复现的采集配置。
+
+    输入：已解析的 task 字典、外部传入的 Random（便于评测复现和单测）。
+    输出：试次列表，每项含 id / stage / x / y / z / yaw（弧度，与 /sim/place 对齐）。
+    依赖：task.yaml 的 eval.variants、eval.trials_per_variant、spawn.*，无 ROS 依赖。
+    """
+    config = task.get("eval") or {}
+    variants = int(config.get("variants", 0))
+    per_variant = int(config.get("trials_per_variant", 0))
+    if variants <= 0 or per_variant <= 0:
+        raise ValueError("eval.variants 和 eval.trials_per_variant 必须大于 0")
+
+    spawn = task["spawn"]
+    cube = spawn["cube"]
+    center_x, center_y, center_z = (float(v) for v in cube["center"])
+    base_yaw = math.radians(float(cube.get("yaw_deg", 0.0)))
+    randomization = spawn.get("randomization") or {}
+
+    trials = []
+    for index in range(variants):
+        name = f"stage{index}"
+        if name not in randomization:
+            raise ValueError(f"eval 需要 {name} 的随机参数，task.yaml 里没有")
+        stage = randomization[name]
+        half_x = float(stage.get("cube_x", 0.0))
+        half_y = float(stage.get("cube_y", 0.0))
+        yaw_amp = math.radians(float(stage.get("cube_yaw_deg", 0.0)))
+        for value in (half_x, half_y, yaw_amp):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} 的半宽/朝向幅度必须是非负有限值：{stage}")
+
+        for _ in range(per_variant):
+            trials.append(
+                {
+                    "id": len(trials) + 1,
+                    "stage": name,
+                    "x": center_x + (rng.uniform(-half_x, half_x) if half_x else 0.0),
+                    "y": center_y + (rng.uniform(-half_y, half_y) if half_y else 0.0),
+                    "z": center_z,
+                    "yaw": base_yaw
+                    + (rng.uniform(-yaw_amp, yaw_amp) if yaw_amp else 0.0),
+                }
+            )
+    return trials
+
+
 class Orchestrator(Node):
     def __init__(self):
         super().__init__("orchestrator")
@@ -80,9 +131,14 @@ class Orchestrator(Node):
         with open(self.task_file, encoding="utf-8") as f:
             self.task = yaml.safe_load(f)
 
-        if self.mode != "expert":
-            # 其他模式先占位，避免误启动后跑出一堆没意义的数据
-            self.get_logger().error(f"mode={self.mode} 还没实现，只支持 expert")
+        # eval_real 先占位：真机评测的摆位/复位/安全链路都没接，宁可启动就报错
+        if self.mode == "eval_real":
+            self.get_logger().error("mode=eval_real 还没实现（真机评测占位）")
+            raise SystemExit(2)
+        if self.mode not in ("expert", "eval"):
+            self.get_logger().error(
+                f"未知 mode={self.mode}，只支持 expert / eval / eval_real(占位)"
+            )
             raise SystemExit(2)
 
         cfg = self.task.get("expert", {})
@@ -94,9 +150,21 @@ class Orchestrator(Node):
         self.base = [float(v) for v in self.task["spawn"]["cube"]["center"][:2]]
         # 方块朝向随机幅度（弧度）：stage0.cube_yaw_deg 是 ± 幅度，0 表示不随机。
         # 每轮独立采样，专家按真值 yaw 转腕部对齐抓取。
-        stage0 = (self.task.get("spawn") or {}).get("randomization", {}).get("stage0", {})
+        rand = (self.task.get("spawn") or {}).get("randomization", {})
+        stage0 = rand.get("stage0", {})
         self.yaw_amp = math.radians(float(stage0.get("cube_yaw_deg", 0.0)))
+        # 随机区半宽：stage0.cube_x/cube_y 是相对 spawn.cube.center 的半宽，
+        # 缺省回落到 expert.radius_m；两者都为 0 即固定位姿。
+        self.half_xy = (
+            float(stage0.get("cube_x", self.radius)),
+            float(stage0.get("cube_y", self.radius)),
+        )
         self.rng = random.Random()
+        if self.mode == "eval":
+            # 判定器自己在 episode.timeout_s 后会给出失败结论；这里多留 5s 只做
+            # 兜底，避免两边同时超时、谁先到不确定。
+            episode = self.task.get("episode") or {}
+            self.trial_timeout = float(episode.get("timeout_s", 15.0)) + 5.0
 
         self.abort = False
         self.busy = False
@@ -119,6 +187,9 @@ class Orchestrator(Node):
 
         # 专家是长动作：要进度、要能取消，所以走 action 而不是服务
         self.ac_expert = ActionClient(self, RunOnce, "/expert/run_once", callback_group=cb)
+        # 评测走策略 Action：一次试次一个 goal，取消即停。复用 RunOnce，区别是
+        # 策略不会自己结束，由 orchestrator 根据判定/超时主动 cancel。
+        self.ac_policy = ActionClient(self, RunOnce, "/policy/run_once", callback_group=cb)
 
         # ---- 反馈走话题 ------------------------------------------------------
         # 状态要能追上后启动的订阅者；事件要防止被连续的 begin/end 挤掉，所以深度不同。
@@ -139,7 +210,12 @@ class Orchestrator(Node):
         self.create_subscription(String, "/orch/result", self.on_result, 10, callback_group=cb)
 
         # ---- 下游状态（订阅，不主动 ping） -----------------------------------
-        self.status_order = ("sim", "expert", "recorder", "detector")
+        # 采集盯 expert，评测盯 policy；两侧的状态话题名不同
+        self.status_order = (
+            ("sim", "recorder", "detector", "policy")
+            if self.mode == "eval"
+            else ("sim", "expert", "recorder", "detector")
+        )
         for name in self.status_order:
             self.create_subscription(
                 String,
@@ -213,7 +289,8 @@ class Orchestrator(Node):
             self.running = True
             self.abort = False
             self.stop_requested = False
-            self.run_thread = threading.Thread(target=self.run, daemon=True)
+            target = self._run_eval if self.mode == "eval" else self.run
+            self.run_thread = threading.Thread(target=target, daemon=True)
         self.run_thread.start()
         self.get_logger().info("收到开始请求，编排线程已启动")
         resp.success = True
@@ -301,15 +378,17 @@ class Orchestrator(Node):
         for name, cli in self.required.items():
             if not cli.wait_for_service(timeout_sec=2.0):
                 missing.append(name)
-        if not self.ac_expert.wait_for_server(timeout_sec=2.0):
-            missing.append("expert.run_once")
+        action_name = "policy.run_once" if self.mode == "eval" else "expert.run_once"
+        action_client = self.ac_policy if self.mode == "eval" else self.ac_expert
+        if not action_client.wait_for_server(timeout_sec=2.0):
+            missing.append(action_name)
         if missing:
             if self.dry_run:
                 self.get_logger().warn(f"dry_run：缺少 {missing}，用空操作代替")
                 return True
             self.get_logger().error(f"缺少必需服务/动作：{missing}，中止")
             return False
-        self.get_logger().info(f"前置检查通过：{list(self.required) + ['expert.run_once']}")
+        self.get_logger().info(f"前置检查通过：{list(self.required) + [action_name]}")
         return True
 
     # ---------------------------------------------------------------- 服务调用
@@ -421,9 +500,8 @@ class Orchestrator(Node):
 
             total = self.count * self.rounds
             idx = 0
-            for i in range(self.count):
-                x = self.base[0] + (i % 10 - 5) * self.radius / 5.0
-                y = self.base[1] + ((i // 10) % 10 - 5) * self.radius / 5.0
+            for _ in range(self.count):
+                x, y = self._sample_xy()
                 for r in range(self.rounds):
                     if self.abort or self.stop_requested:
                         break
@@ -456,6 +534,106 @@ class Orchestrator(Node):
             with self.state_lock:
                 self.running = False
             self.get_logger().info("编排线程退出")
+
+    def _run_eval(self):
+        """评测主循环：按 stage0/1/2 跑试次，汇总每个变体的成功率。
+
+        杯子在本轮内不动，开跑前同步一次；方块和机械臂由 /sim/place 每试次复位。
+        试次按 stage 连续排列（stage0 跑完再 stage1），中途出问题也能看出是哪
+        一档不稳。最后按 eval.accept 给每档贴结论：too_easy / usable / too_hard。
+        """
+        try:
+            if not self.check_nodes():
+                return 1
+
+            trials = build_eval_trials(self.task, self.rng)
+            cup = [float(v) for v in self.task["spawn"]["cup"]["center"]]
+            if not self.call(
+                self.cli_setup,
+                "sim.setup",
+                Setup.Request(cup_x=cup[0], cup_y=cup[1], cup_z=cup[2]),
+                timeout=5.0,
+            ):
+                self.get_logger().error("场景初始化失败，本轮不跑")
+                return 1
+
+            os.makedirs(self.out_dir, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            summary = {
+                "mode": "eval",
+                "task": self.task.get("name"),
+                "started": stamp,
+                "trials": [],
+                "variants": {},
+            }
+
+            results = []
+            for trial in trials:
+                if self.abort or self.stop_requested:
+                    break
+                self.get_logger().info(
+                    f"=== 评测 {trial['id']}/{len(trials)} {trial['stage']} "
+                    f"位置 ({trial['x']:.3f}, {trial['y']:.3f}) "
+                    f"朝向 {math.degrees(trial['yaw']):.1f}°"
+                )
+                results.append(self.run_trial_eval(trial))
+                ok = sum(1 for t in results if t["success"])
+                self.get_logger().info(f"进度：{ok}/{len(results)} 成功")
+
+            accept = (self.task.get("eval") or {}).get("accept") or {}
+            too_easy = float(accept.get("too_easy", 1.0))
+            too_hard = float(accept.get("too_hard", 0.0))
+            variants = {}
+            for name in sorted({t["stage"] for t in results}):
+                group = [t for t in results if t["stage"] == name]
+                good = sum(1 for t in group if t["success"])
+                rate = good / len(group) if group else 0.0
+                if rate > too_easy:
+                    verdict = "too_easy"
+                elif rate < too_hard:
+                    verdict = "too_hard"
+                else:
+                    verdict = "usable"
+                variants[name] = {
+                    "trials": len(group),
+                    "success": good,
+                    "rate": round(rate, 4),
+                    "verdict": verdict,
+                }
+                self.get_logger().info(
+                    f"{name}: {good}/{len(group)} ({rate:.0%}) → {verdict}"
+                )
+
+            summary["trials"] = results
+            summary["variants"] = variants
+            summary["success"] = sum(1 for t in results if t["success"])
+            summary["finished"] = time.strftime("%Y%m%d_%H%M%S")
+            summary["aborted"] = self.abort
+            path = os.path.join(self.out_dir, f"eval_run_{stamp}.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(summary, f, ensure_ascii=False, indent=2)
+            self.get_logger().info(
+                f"评测结束：{summary['success']}/{len(results)} 成功，明细 {path}"
+            )
+            return 0
+        finally:
+            with self.state_lock:
+                self.running = False
+            self.get_logger().info("评测线程退出")
+
+    def _sample_xy(self) -> tuple[float, float]:
+        """在随机区内采一个方块平面位置。
+
+        半宽都为 0（stage0）时直接返回中心：固定位姿是训练集的第一步，
+        不能引入随机。否则在中心±半宽的矩形里均匀取点。
+        """
+        if self.half_xy == (0.0, 0.0):
+            return self.base[0], self.base[1]
+        hx, hy = self.half_xy
+        return (
+            self.base[0] + self.rng.uniform(-hx, hx),
+            self.base[1] + self.rng.uniform(-hy, hy),
+        )
 
     def _trial_msg(self, idx: int, event: str) -> String:
         """构造试次边界事件：begin 表示开始判定/录制，end 表示本试次收尾。"""
@@ -520,6 +698,97 @@ class Orchestrator(Node):
 
         # 5. 关窗。recorder 收到 end 自己 flush/close；它出了问题，下一个试次的
         #    check_ready 会发现（readiness 不再是 idle），不需要在这里同步等。
+        self.pub_trial.publish(self._trial_msg(idx, "end"))
+        trial["duration_s"] = round(time.monotonic() - t0, 2)
+        return trial
+
+    def run_trial_eval(self, trial: dict) -> dict:
+        """跑一次评测：摆方块 → 开窗 → 发策略 Action → 等判定/超时 → 停策略 → 关窗。
+
+        和专家试次的根本区别：专家跑完固定序列会自己结束，策略不会。所以这里
+        不能"先等 action 结束、再等判定"，必须同时盯三件事——detector 的
+        /orch/result、策略 Action 自己异常结束、试次超时/中止。任何一件发生
+        就先停策略，确认停住之后才关窗。
+
+        任务成败只看 detector 的结论：成功之后我们主动 cancel，Action 结果是
+        CANCELED 属于正常收尾，不能当成失败。
+
+        入参是 build_eval_trials 产出的试次（含 stage/x/y/z/yaw），原地补
+        success/reason/detector/duration_s 后返回。
+        """
+        idx = trial["id"]
+        t0 = time.monotonic()
+        trial.setdefault("success", False)
+        trial.setdefault("reason", "")
+
+        # 0. 开跑前确认下游都活着，理由同 run_trial：此刻还没有副作用
+        problems = self.wait_ready(self.ready_wait)
+        if problems:
+            trial["reason"] = "not_ready: " + "; ".join(problems)
+            self.get_logger().warn(f"试次 {idx} 跳过：{trial['reason']}")
+            return trial
+
+        # 1. 摆方块 + 复位机械臂：两者都完成服务才返回 true
+        if not self.call(
+            self.cli_place,
+            "sim.place",
+            Place.Request(x=trial["x"], y=trial["y"], z=trial["z"], yaw=trial["yaw"]),
+            timeout=10.0,
+        ):
+            trial["reason"] = "place_failed"
+            return trial
+
+        # 2. 开窗。先设 current_trial 再发 begin：detector 可能回得很快，
+        #    结论里的 id 对不上会被直接丢掉。
+        self.current_trial = idx
+        self.result_event.clear()
+        self.last_result = None
+        self.pub_trial.publish(self._trial_msg(idx, "begin"))
+
+        # 3. 异步发策略 goal。策略一直跑到被取消，所以不能像专家那样阻塞等结果。
+        goal = RunOnce.Goal()
+        goal.id = idx
+        send_fut = self.ac_policy.send_goal_async(goal)
+        handle = send_fut.result() if self._wait_future(send_fut, 5.0) else None
+        if handle is None or not handle.accepted:
+            self.pub_trial.publish(self._trial_msg(idx, "end"))
+            trial["reason"] = "policy_not_started"
+            trial["duration_s"] = round(time.monotonic() - t0, 2)
+            return trial
+        result_fut = handle.get_result_async()
+
+        # 4. 同时等判定 / 策略异常结束 / 超时 / 中止，谁先到算谁
+        deadline = time.monotonic() + self.trial_timeout
+        while time.monotonic() < deadline:
+            if self.result_event.wait(timeout=0.05):
+                break
+            if self.abort or result_fut.done():
+                break
+
+        if self.result_event.is_set() and self.last_result is not None:
+            trial["success"] = bool(self.last_result.get("success"))
+            trial["reason"] = self.last_result.get("reason", "")
+            trial["detector"] = self.last_result
+        elif self.abort:
+            trial["reason"] = "aborted"
+        elif result_fut.done():
+            # 策略没等到判定就退出了（推理报错、观测断流、执行层异常）
+            res = result_fut.result().result
+            message = getattr(res, "message", "") or "no message"
+            trial["reason"] = f"policy_stopped: {message}"
+        else:
+            trial["reason"] = "timeout"
+
+        # 5. 停策略并等它真的停完。取消被接受不等于执行循环退出：必须等 Action
+        #    返回 CANCELED（result_fut 完成）。停不下来就置 abort，下一轮不做
+        #    /sim/place——机械臂还在动的时候复位是危险的。
+        if not result_fut.done():
+            handle.cancel_goal_async()
+            if not self._wait_future(result_fut, 5.0):
+                trial["reason"] += "; policy_stop_unconfirmed"
+                self.get_logger().error(f"试次 {idx} 策略停不下来，中止后续试次")
+                self.abort = True
+
         self.pub_trial.publish(self._trial_msg(idx, "end"))
         trial["duration_s"] = round(time.monotonic() - t0, 2)
         return trial

@@ -5,8 +5,8 @@
 两者不能同进程。所以仿真侧（sim_app，py3.11，无 ROS）只做仿真，这一层（py3.10）
 只做话题收发，中间用本机 unix socket 传数据。
 
-对外接口和真机完全一致，下游（policy / action_executor / recorder）不需要知道
-自己接的是仿真还是真机：
+对外接口和真机完全一致，下游（policy / recorder）不需要知道自己接的是仿真
+还是真机：
 
   订阅  /joint_commands        std_msgs/Float64MultiArray（7 维）
   发布  /joint_states          sensor_msgs/JointState（6 关节 + 夹爪）

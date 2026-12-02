@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
 """policy_node.py — 把 lerobot 的策略包成 ROS 2 节点。
 
-职责：收到 /policy/infer_request → 用缓存的最新观测推理一次 → 发一个 chunk。
-时序、队列、平滑、安全全在 action_executor 里，这里一概不管。
+职责：收到 /policy/run_once 的 goal 后自己驱动整个试次——按 30Hz 从队列里
+取动作发 /joint_commands，队列快空时用缓存的最新观测推理一次补上。推理、
+时序、队列都在本节点内完成。
 
-它不知道下游怎么执行，也不知道 action_executor 存在；换 ACT → SmolVLA 只改
-policy_path 和 policy_type。
+一个 goal 就是一个试次：策略不知道任务何时成功，由 orchestrator 根据
+success_detector 的结论（或超时）cancel。Action 返回值只表示执行怎么收尾，
+任务成败以 detector 为准。
+
+换 ACT → SmolVLA 只改 policy_path 和 policy_type。
 
 话题
   订阅  /camera/front/image_raw, /camera/wrist/image_raw
-        /joint_states, /task/instruction, /policy/infer_request
-  发布  /policy/action_chunk   (std_msgs/Float64MultiArray)
-        data[0] = 观测时刻（秒），data[1] = chunk_size，data[2:] = N×7
+        /joint_states, /task/instruction
+  发布  /joint_commands        (std_msgs/Float64MultiArray, 7 维)
+        /policy/status         (std_msgs/String, JSON 心跳)
+  动作  /policy/run_once       (alicia_interfaces/RunOnce)
 
-时间基准：全链路 30Hz。chunk 里的每一步代表 1/30 秒，下游按这个节奏消费；
-相机、/joint_states、/joint_commands、训练数据集的 fps 必须都是 30。
+时间基准：全链路 30Hz。chunk 里的每一步代表 1/30 秒；推理回来时已经过了
+k 步，从第 k 步开始播。相机、/joint_states、/joint_commands、数据集 fps
+必须都是 30。
 
-观测对齐：三路各缓存 5 帧，时间戳一律用 header.stamp（采集时刻，不是收到时刻）。
-推理时以最新图像为锚，找关节状态里离它最近的一帧，两者相差不超过一帧（33ms）
-就算同一时刻。找不到就跳过这次请求，等 action_executor 重发。
+观测对齐：三路各缓存 5 帧，时间戳一律用 header.stamp（采集时刻，不是收到
+时刻）。推理时以最新图像为锚，找关节状态里离它最近的一帧，两者相差不超过
+一帧（33ms）就算同一时刻；找不到就跳过这次请求，下一拍再要。
 
 前置：本文件不需要 colcon，直接 python3 跑。
       checkpoint 目录里必须有 lerobot 自己的 config.json 和 stats。
@@ -26,6 +32,7 @@ policy_path 和 policy_type。
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections import deque
@@ -33,14 +40,22 @@ from collections import deque
 import numpy as np
 import rclpy
 import torch
+from alicia_interfaces.action import RunOnce
+from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image, JointState
-from std_msgs.msg import Empty, Float64MultiArray, String
+from std_msgs.msg import Float64MultiArray, String
 
 ACTION_DIM = 7
+
+# 控制循环参数（沿用之前执行层调好的实测值）
+DT = 1.0 / 30.0            # 指令周期
+REQUEST_TIMEOUT = 0.5      # 推理请求多久没回应算丢
+REQUEST_LEAD = 0.12        # 提前多少秒要下一段，抵消推理延迟
+HOLD_TIMEOUT = 0.2         # 队列空后保持最后一个动作的时长
 
 # 按类型拿策略类。加新模型只改这张表，不动别的代码。
 _POLICY_CLASSES = {
@@ -131,12 +146,6 @@ class PolicyNode(Node):
             history=HistoryPolicy.KEEP_LAST,
             depth=self.buffer_len,
         )
-        # 推理请求：只有"最新一次"有意义，depth 1 让积压的旧请求直接被顶掉
-        qos_req = QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=1,
-        )
         # 任务指令：transient_local（相当于 latched），后启动的节点也能拿到最后一条。
         # 发布方也必须用同样的 durability，否则匹配不上。
         qos_task = QoSProfile(
@@ -160,21 +169,37 @@ class PolicyNode(Node):
         self.sub_task = self.create_subscription(
             String, "/task/instruction", self._on_task, qos_task, callback_group=cb
         )
-        self.sub_req = self.create_subscription(
-            Empty, "/policy/infer_request", self._on_request, qos_req, callback_group=cb
+
+        # ---- 执行接口 ------------------------------------------------------
+        # 一个试次一个 goal：策略拿到 goal 就开始按 30Hz 发动作，直到 orchestrator
+        # 在 detector 给出结论后 cancel。
+        self.running = False
+        self._goal_active = False
+        self.queue: deque[list[float]] = deque()
+        self.last_action = None
+        self.last_chunk_t = 0.0
+        self.last_chunk_dur = 0.0
+        self.hold_since = None
+        self.in_flight = False
+        self.in_flight_since = 0.0
+        self.pub_cmd = self.create_publisher(Float64MultiArray, "/joint_commands", 10)
+        self.ac_server = ActionServer(
+            self,
+            RunOnce,
+            "/policy/run_once",
+            execute_callback=self._on_run_execute,
+            goal_callback=self._on_run_goal,
+            cancel_callback=self._on_run_cancel,
+            callback_group=cb,
         )
-        # chunk 用 reliable 保证不丢（一次丢整段等于瞎 2 秒）。
-        # durability 保持 volatile：重启的 action_executor 就算拿到旧 chunk 也没用，
-        # 它不知道这段计划是从第几步开始执行的上下文，等下一段（150ms 内）更干净。
-        qos_chunk = QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.VOLATILE,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=1,
-        )
-        self.pub_chunk = self.create_publisher(
-            Float64MultiArray, "/policy/action_chunk", qos_chunk
-        )
+        self.create_timer(DT, self._control_tick, callback_group=cb)
+
+        # ---- 状态 ----------------------------------------------------------
+        # 5Hz 心跳：orchestrator 的 wait_ready 靠 liveness/readiness 判断能不能
+        # 开跑，字段和 /sim/status、/detector/status 保持一致。
+        self.state = "idle"          # idle / running / error
+        self.pub_status = self.create_publisher(String, "/policy/status", 10)
+        self.create_timer(0.2, self.publish_status, callback_group=cb)
 
         # ---- 推理线程 ------------------------------------------------------
         # 推理和订阅分离：一次 200ms 的推理不能把图像回调堵住
@@ -290,8 +315,120 @@ class PolicyNode(Node):
         with self.lock:
             self.instruction = msg.data
 
-    def _on_request(self, _msg: Empty):
-        self._req_event.set()
+    def publish_status(self):
+        """5Hz 发 /policy/status，供 orchestrator 就绪检查。
+
+        liveness 恒 true：这条消息能发出来就说明节点活着。readiness 表示能不能
+        接活——模型已加载且没进错误态。state 给 idle/running，便于日志区分
+        "空闲"和"正在跑试次"。
+        """
+        payload = {
+            "node": "policy",
+            "liveness": True,
+            "readiness": self.state != "error",
+            "state": self.state,
+            "stamp": time.time(),
+        }
+        self.pub_status.publish(String(data=json.dumps(payload)))
+
+    # -------------------------------------------------------------- 执行接口
+    def _on_run_goal(self, _goal_request) -> GoalResponse:
+        """只接受单 goal：两个控制循环同时发 /joint_commands 会互相打架。"""
+        if self._goal_active:
+            self.get_logger().warn("已有策略试次在跑，拒绝新 goal")
+            return GoalResponse.REJECT
+        self._goal_active = True
+        return GoalResponse.ACCEPT
+
+    def _on_run_cancel(self, _goal_handle) -> CancelResponse:
+        """取消一律接受：判定成功或到点后必须马上停，不接受就会多跑动作。"""
+        self.running = False
+        self.get_logger().info("收到取消请求，停止下发动作")
+        return CancelResponse.ACCEPT
+
+    def _on_run_execute(self, goal_handle):
+        """执行一次策略试次，一直跑到被取消。
+
+        策略自己不知道任务何时完成，所以这里不设内部终止条件：成功/超时由
+        detector 判定、orchestrator 取消。取消被接受后本回调返回，Action 的
+        结果是 CANCELED，但任务成败以 detector 为准。
+        """
+        t0 = time.monotonic()
+        # 新试次清空上一条遗留的动作和计时，避免旧 chunk 在第一拍被执行
+        self.queue.clear()
+        self.last_action = None
+        self.hold_since = None
+        self.last_chunk_t = 0.0
+        self.last_chunk_dur = 0.0
+        self.in_flight = False
+        self.running = True
+        self.state = "running"
+        self.get_logger().info(f"策略试次开始 id={goal_handle.request.id}")
+        try:
+            while rclpy.ok() and self.running and not goal_handle.is_cancel_requested:
+                time.sleep(0.02)
+        finally:
+            self.running = False
+            self.state = "idle"
+            self._goal_active = False
+        canceled = goal_handle.is_cancel_requested
+        if canceled:
+            goal_handle.canceled()
+        result = RunOnce.Result()
+        result.success = False
+        result.message = "canceled" if canceled else "stopped"
+        result.duration_s = round(time.monotonic() - t0, 2)
+        self.get_logger().info(
+            f"策略试次结束 id={goal_handle.request.id}：{result.message}，{result.duration_s}s"
+        )
+        return result
+
+    # -------------------------------------------------------------- 控制循环
+    def _control_tick(self):
+        """30Hz 主循环：每拍发一条动作，并按节奏提前要下一段。
+
+        队列空时短暂保持最后一个动作（保持超时后停发）；请求周期 =
+        chunk 时长 − 提前量，保证下一段在当前段播完之前到达。
+        """
+        if not self.running:
+            return
+        now = time.monotonic()
+
+        if self.queue:
+            action = self.queue.popleft()
+            self.last_action = action
+            self.hold_since = None
+            self._publish_cmd(action)
+        elif self.last_action is not None:
+            if self.hold_since is None:
+                self.hold_since = now
+            if now - self.hold_since <= HOLD_TIMEOUT:
+                self._publish_cmd(self.last_action)
+
+        self._maybe_request(now)
+
+    def _publish_cmd(self, action):
+        msg = Float64MultiArray()
+        msg.data = [float(v) for v in action]
+        self.pub_cmd.publish(msg)
+
+    def _maybe_request(self, now: float):
+        """按时间要 chunk，不按队列长度。
+
+        队列长度做判据等价于"播完了才要"，每个 chunk 边界都要空等一次推理
+        延迟。正确节奏是：下一段必须在当前段播完之前到达，所以请求周期 =
+        chunk 时长 − 提前量。
+        """
+        if self.in_flight and now - self.in_flight_since > REQUEST_TIMEOUT:
+            self.in_flight = False
+            self.get_logger().warn("推理请求无回应", throttle_duration_sec=1.0)
+        if self.in_flight:
+            return
+        due = max(0.05, self.last_chunk_dur - REQUEST_LEAD)
+        if now - self.last_chunk_t >= due:
+            self._req_event.set()
+            self.in_flight = True
+            self.in_flight_since = now
 
     # ------------------------------------------------------------------ 推理
     def _infer_loop(self):
@@ -312,6 +449,10 @@ class PolicyNode(Node):
             )
             return
         obs_t, front, wrist, state = aligned
+        # 记录推理开始时刻：obs_t 是观测采集时刻，和它一减就是观测滞后；
+        # 加推理耗时才是这段 chunk 真正"已经过去"的时间。
+        t0_mono = time.monotonic()
+        t0_ros = self.get_clock().now().nanoseconds * 1e-9
 
         h, w = self._image_hw()
         batch = {
@@ -333,13 +474,26 @@ class PolicyNode(Node):
             self._skip(f"输出形状异常 {chunk.shape}，期望 ({self.chunk_size}, {ACTION_DIM})")
             return
 
-        msg = Float64MultiArray()
-        # stamp 用图像时刻：下游 action_executor 靠它算"从第几步开始用"
-        msg.data = [float(obs_t), float(self.chunk_size)] + chunk.astype(float).ravel().tolist()
-        self.pub_chunk.publish(msg)
+        # 直接装进控制队列，不经 DDS 转一圈。从哪一步开始消费由延迟决定：
+        #   已跑过的步数 k = (观测滞后 + 推理耗时) / DT
+        # 观测滞后 = 推理开始时的时刻 − 图像采集时刻；推理耗时用单调钟量。
+        # 否则 chunk 从第 0 步开始播，等于把已经过时的动作重放一遍。
+        infer_s = time.monotonic() - t0_mono
+        obs_age = t0_ros - obs_t
+        now = self.get_clock().now().nanoseconds * 1e-9
+        k = max(0, min(int(round((now - obs_t) / DT)), self.chunk_size))
+        self.queue = deque(row.astype(float).tolist() for row in chunk[k:])
+        self.last_chunk_t = time.monotonic()
+        self.last_chunk_dur = self.chunk_size * DT
+        self.hold_since = None
+        self.in_flight = False
         self.n_ok += 1
         if self.n_ok % 20 == 0:
-            self.get_logger().info(f"已发 {self.n_ok} 个 chunk，跳过 {self.n_skip} 次")
+            self.get_logger().info(
+                f"已推理 {self.n_ok} 次，跳过 {self.n_skip} 次；"
+                f"观测滞后 {obs_age * 1000:.0f}ms + 推理 {infer_s * 1000:.0f}ms"
+                f" → 从第 {k}/{self.chunk_size} 步开始消费"
+            )
 
     def _pick_aligned(self):
         """从三路缓存里挑一组时间对齐的观测。

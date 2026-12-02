@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import json
 import signal
 import subprocess
 import time
@@ -25,6 +26,211 @@ def docker(*args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["docker", *args], capture_output=True, text=True, timeout=timeout
     )
+
+
+def ros2(
+    container: str, repo_root: Path, *args: str, timeout: float = 25.0
+) -> subprocess.CompletedProcess:
+    """在容器里执行一条 ros2 CLI。
+
+    容器和宿主挂同一个绝对路径，`install/setup.bash` 两边一致；`docker exec`
+    不会自动读环境，source 必须在 `bash -lc` 里做。
+    """
+    inner = (
+        "source /opt/ros/humble/setup.bash && "
+        f"source {repo_root}/ros2_ws/install/setup.bash 2>/dev/null; "
+        f"ros2 {' '.join(args)}"
+    )
+    return docker("exec", container, "bash", "-lc", inner, timeout=timeout)
+
+
+def read_status(container: str, repo_root: Path, topic: str) -> dict | None:
+    """读一条 `/{node}/status`，没数据/还没发布时返回 None。
+
+    `ros2 topic echo` 每条消息后面会多打一行 `---`，直接丢给 json.loads 会
+    解析失败；std_msgs/String 的 data 还会带一层引号，一并去掉。
+    """
+    try:
+        out = ros2(
+            container, repo_root, "topic", "echo", topic, "--once",
+            "--field", "data", timeout=20.0,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if out.returncode != 0:
+        return None
+    raw = (out.stdout or "").split("\n---")[0].strip().strip('"')
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+
+def wait_until(cond, timeout: float, interval: float = 1.0, label: str = ""):
+    """轮询直到 cond() 返回真值，超时抛 AssertionError。
+
+    轮询期间任何异常都当作「还没好」：节点刚拉起时 DDS 发现没完成、
+    `topic echo` 非零退出都是常态。
+    """
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            last = cond()
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+        if last:
+            return last
+        time.sleep(interval)
+    raise AssertionError(f"等待超时({timeout:.0f}s)：{label}，最后一次={last!r}")
+
+
+def logs(name: str, tail: int = 40) -> str:
+    out = docker("logs", "--tail", str(tail), name, timeout=30.0)
+    return (out.stdout or "") + (out.stderr or "")
+
+
+def container_log_has(name: str, text: str) -> bool:
+    out = docker("logs", name, timeout=30.0)
+    return text in ((out.stdout or "") + (out.stderr or ""))
+
+
+def stop_container(name: str, timeout_s: float = 300.0) -> None:
+    """SIGTERM 停容器，给足时间让节点走 shutdown()。
+
+    recorder 的 finalize() 只在 SIGTERM 触发的 shutdown 里执行；用 rm -f
+    （SIGKILL）会留下没有 footer 的 parquet。
+    """
+    docker("stop", "-t", str(int(timeout_s)), name, timeout=timeout_s + 30.0)
+
+
+def start_driver(
+    repo_root: Path,
+    task_file: Path,
+    detector_file: Path,
+    log_dir: Path,
+    run_dir: Path,
+    domain: str,
+    image: str,
+    name: str,
+    ready_wait_s: float = 120.0,
+) -> None:
+    """起 orchestrator + sim_expert + sim_bridge + success_detector。
+
+    四个节点必须在同一个 source 过的 shell 里：`A & B & ...` 拆开后
+    `source install/setup.bash` 只作用于第一个，其余三个 import
+    `alicia_interfaces` 会直接 ModuleNotFoundError。所以整组包进 `{ ...; }`。
+
+    `ready_wait_s` 给到 120s：Isaac 起得慢，recorder 回灌整集图像也要十几秒，
+    默认 3s 会把「还没准备完」误判成失活。
+    """
+    docker("rm", "-f", name)
+    cmd = (
+        "source /opt/ros/humble/setup.bash && "
+        f"cd {repo_root}/ros2_ws && "
+        "{ [ -d install/alicia_interfaces/share/alicia_interfaces ] || "
+        "colcon build --packages-select alicia_interfaces ; } && "
+        f"source {repo_root}/ros2_ws/install/setup.bash && "
+        f"cd {repo_root} && "
+        "{ "
+        f"python3 ros2_ws/src/orchestrator/orchestrator_node.py --ros-args "
+        f"-p task_file:={task_file} -p out_dir:={log_dir} "
+        f"-p ready_wait_s:={ready_wait_s} "
+        f"> {log_dir}/node_orchestrator.log 2>&1 & "
+        f"python3 ros2_ws/src/sim_expert/sim_expert.py --ros-args "
+        f"-p task_file:={task_file} "
+        f"> {log_dir}/node_expert.log 2>&1 & "
+        f"python3 ros2_ws/src/sim_bridge/sim_bridge.py --ros-args "
+        f"-p sim_cmd_sock:={run_dir}/sim_cmd.sock "
+        f"-p sim_state_sock:={run_dir}/sim_state.sock "
+        f"> {log_dir}/node_bridge.log 2>&1 & "
+        f"python3 ros2_ws/src/success_detector/success_detector.py --ros-args "
+        f"-p config_file:={detector_file} "
+        f"> {log_dir}/node_detector.log 2>&1 & "
+        "wait ; }"
+    )
+    out = docker(
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--network",
+        "host",
+        # 与 recorder 共享 IPC：FastDDS 走 SHM，两个容器的 /dev/shm 互不可见
+        "--ipc",
+        "host",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "-e",
+        f"ROS_DOMAIN_ID={domain}",
+        "-e",
+        f"FASTRTPS_DEFAULT_PROFILES_FILE={repo_root}/docker/fastdds/profile.xml",
+        "-e",
+        "PYTHONUNBUFFERED=1",
+        "-v",
+        f"{repo_root}:{repo_root}",
+        "-w",
+        str(repo_root),
+        image,
+        "bash",
+        "-lc",
+        cmd,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"driver 容器启动失败：{out.stderr}")
+
+
+def start_recorder(
+    repo_root: Path,
+    task_file: Path,
+    domain: str,
+    image: str,
+    name: str,
+) -> None:
+    """起 recorder 容器。
+
+    它只订阅 `/joint_states`、两路图像和 `/orch/*`，不调任何服务，所以
+    orchestrator 的 readiness 检查全靠它自己发的 `/recorder/status`。
+
+    药丸与 driver 同理：`--ipc host` 让 FastDDS 的 SHM 段跨容器可见。
+    """
+    docker("rm", "-f", name)
+    cmd = (
+        "source /opt/ros/humble/setup.bash && "
+        f"cd {repo_root} && "
+        "python3 ros2_ws/src/recorder/recorder_node.py --ros-args "
+        f"-p task_file:={task_file}"
+    )
+    out = docker(
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--network",
+        "host",
+        "--ipc",
+        "host",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "-e",
+        f"ROS_DOMAIN_ID={domain}",
+        "-e",
+        f"FASTRTPS_DEFAULT_PROFILES_FILE={repo_root}/docker/fastdds/profile.xml",
+        "-e",
+        "PYTHONUNBUFFERED=1",
+        "-v",
+        f"{repo_root}:{repo_root}",
+        "-w",
+        str(repo_root),
+        image,
+        "bash",
+        "-lc",
+        cmd,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"recorder 容器启动失败：{out.stderr}")
 
 
 def preflight(py_robot_sim: str, image: str) -> None:
@@ -113,6 +319,8 @@ def prepare(
     scene_out.write_text(
         yaml.safe_dump(scene, allow_unicode=True, sort_keys=False), encoding="utf-8"
     )
+    # 调用方的 sim_log 可能放在 art 下的子目录（如 logs/），先补建父目录
+    sim_log.parent.mkdir(parents=True, exist_ok=True)
     sim_log.touch()
 
 
@@ -193,7 +401,7 @@ def wait_sim_ready(
                 del tail[:-40]  # 只留最后 40 行，别让几十 MB 日志常驻内存
 
             if proc.poll() is not None:
-                pytest.fail(
+                raise RuntimeError(
                     f"sim_app 提前退出（exit={proc.returncode}），日志末尾：\n"
                     + "\n".join(tail)
                 )
@@ -201,7 +409,9 @@ def wait_sim_ready(
                 return
             time.sleep(0.5)
 
-    pytest.fail(f"等 sim_app 就绪超时（{timeout:.0f}s），日志末尾：\n" + "\n".join(tail))
+    raise RuntimeError(
+        f"等 sim_app 就绪超时（{timeout:.0f}s），日志末尾：\n" + "\n".join(tail)
+    )
 
 
 def stop_sim(proc: subprocess.Popen) -> None:

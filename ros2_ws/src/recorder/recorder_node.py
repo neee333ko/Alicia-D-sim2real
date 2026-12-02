@@ -505,6 +505,9 @@ class RecorderNode(Node):
                 )
                 return
             ep, n = self.ep, self.ep.finish()
+            # staging 交给回灌线程了，这里必须放手：shutdown() 看到 self.ep
+            # 非空会当成"没录完"，把正在回灌的目录删掉，_ingest 读不到 npy。
+            self.ep = None
             self.state = "flushing"
             self.publish_status()
             self.get_logger().info(f"结束录制 ep={ep_id} frames={n}，等 result 回灌")

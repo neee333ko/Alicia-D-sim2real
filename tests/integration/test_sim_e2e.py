@@ -151,179 +151,33 @@ gripper:
 
 
 def _start_driver() -> None:
-    """起 orchestrator + sim_expert + sim_bridge + success_detector。
-
-    四个节点必须在同一个 source 过的 shell 里：`A & B & ...` 拆开后
-    `source install/setup.bash` 只作用于第一个，其余三个 import
-    `alicia_interfaces` 会直接 ModuleNotFoundError。所以整组包进 `{ ...; }`。
-
-    `ready_wait_s` 给到 120s：Isaac 起得慢，recorder 回灌整集图像也要十几秒，
-    默认 3s 会把「还没准备完」误判成失活。
-
-    起之前先删同名容器：上一次跑崩/被 Ctrl-C 打断时容器会留下，`docker run`
-    会直接报 name conflict，白白浪费一次 Isaac 启动。
-    """
-    h.docker("rm", "-f", C_DRIVER)
-    cmd = (
-        "source /opt/ros/humble/setup.bash && "
-        f"cd {ROOT}/ros2_ws && "
-        "{ [ -d install/alicia_interfaces/share/alicia_interfaces ] || "
-        "colcon build --packages-select alicia_interfaces ; } && "
-        f"source {ROOT}/ros2_ws/install/setup.bash && "
-        f"cd {ROOT} && "
-        "{ "
-        f"python3 ros2_ws/src/orchestrator/orchestrator_node.py --ros-args "
-        f"-p task_file:={TASK_E2E} -p out_dir:={LOG_DIR} "
-        f"-p ready_wait_s:=120.0 "
-        f"> {LOG_DIR}/node_orchestrator.log 2>&1 & "
-        f"python3 ros2_ws/src/sim_expert/sim_expert.py --ros-args "
-        f"-p task_file:={TASK_E2E} "
-        f"> {LOG_DIR}/node_expert.log 2>&1 & "
-        f"python3 ros2_ws/src/sim_bridge/sim_bridge.py --ros-args "
-        f"-p sim_cmd_sock:={RUN_DIR}/sim_cmd.sock "
-        f"-p sim_state_sock:={RUN_DIR}/sim_state.sock "
-        f"> {LOG_DIR}/node_bridge.log 2>&1 & "
-        f"python3 ros2_ws/src/success_detector/success_detector.py --ros-args "
-        f"-p config_file:={DETECTOR_E2E} "
-        f"> {LOG_DIR}/node_detector.log 2>&1 & "
-        "wait ; }"
+    h.start_driver(
+        ROOT, TASK_E2E, DETECTOR_E2E, LOG_DIR, RUN_DIR, DOMAIN, DRIVER_IMAGE, C_DRIVER
     )
-    out = h.docker(
-        "run",
-        "-d",
-        "--name",
-        C_DRIVER,
-        "--network",
-        "host",
-        # 与 recorder 共享 IPC：FastDDS 走 SHM，两个容器的 /dev/shm 互不可见
-        "--ipc",
-        "host",
-        "--user",
-        f"{os.getuid()}:{os.getgid()}",
-        "-e",
-        f"ROS_DOMAIN_ID={DOMAIN}",
-        "-e",
-        f"FASTRTPS_DEFAULT_PROFILES_FILE={ROOT}/docker/fastdds/profile.xml",
-        "-e",
-        "PYTHONUNBUFFERED=1",
-        "-v",
-        f"{ROOT}:{ROOT}",
-        "-w",
-        str(ROOT),
-        DRIVER_IMAGE,
-        "bash",
-        "-lc",
-        cmd,
-    )
-    if out.returncode != 0:
-        pytest.fail(f"driver 容器启动失败：{out.stderr}")
 
 
 def _start_recorder() -> None:
-    """起 recorder 容器。
-
-    它只订阅 `/joint_states`、两路图像和 `/orch/*`，不调任何服务，所以
-    orchestrator 的 readiness 检查全靠它自己发的 `/recorder/status`。
-    """
-    h.docker("rm", "-f", C_RECORDER)
-    cmd = (
-        "source /opt/ros/humble/setup.bash && "
-        f"cd {ROOT} && "
-        "python3 ros2_ws/src/recorder/recorder_node.py --ros-args "
-        f"-p task_file:={TASK_E2E}"
-    )
-    out = h.docker(
-        "run",
-        "-d",
-        "--name",
-        C_RECORDER,
-        "--network",
-        "host",
-        "--ipc",
-        "host",
-        "--user",
-        f"{os.getuid()}:{os.getgid()}",
-        "-e",
-        f"ROS_DOMAIN_ID={DOMAIN}",
-        "-e",
-        f"FASTRTPS_DEFAULT_PROFILES_FILE={ROOT}/docker/fastdds/profile.xml",
-        "-e",
-        "PYTHONUNBUFFERED=1",
-        "-v",
-        f"{ROOT}:{ROOT}",
-        "-w",
-        str(ROOT),
-        RECORDER_IMAGE,
-        "bash",
-        "-lc",
-        cmd,
-    )
-    if out.returncode != 0:
-        pytest.fail(f"recorder 容器启动失败：{out.stderr}")
+    h.start_recorder(ROOT, TASK_E2E, DOMAIN, RECORDER_IMAGE, C_RECORDER)
 
 
 def _ros2(*args: str, timeout: float = 25.0) -> subprocess.CompletedProcess:
-    """在 driver 容器里执行一条 ros2 CLI。
-
-    容器和宿主挂同一个绝对路径，`install/setup.bash` 两边一致；`docker exec`
-    不会自动读环境，source 必须在 `bash -lc` 里做。
-    """
-    inner = (
-        "source /opt/ros/humble/setup.bash && "
-        f"source {ROOT}/ros2_ws/install/setup.bash 2>/dev/null; "
-        f"ros2 {' '.join(args)}"
-    )
-    return h.docker("exec", C_DRIVER, "bash", "-lc", inner, timeout=timeout)
+    return h.ros2(C_DRIVER, ROOT, *args, timeout=timeout)
 
 
 def _read_status(topic: str) -> dict | None:
-    """读一条 `/{node}/status`，没数据/还没发布时返回 None。
-
-    `ros2 topic echo` 每条消息后面会多打一行 `---`，直接丢给 json.loads 会
-    解析失败；std_msgs/String 的 data 还会带一层引号，一并去掉。
-    """
-    try:
-        out = _ros2("topic", "echo", topic, "--once", "--field", "data", timeout=20.0)
-    except subprocess.TimeoutExpired:
-        return None
-    if out.returncode != 0:
-        return None
-    raw = (out.stdout or "").split("\n---")[0].strip().strip('"')
-    if not raw:
-        return None
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return None
+    return h.read_status(C_DRIVER, ROOT, topic)
 
 
 def _wait_until(cond, timeout: float, interval: float = 1.0, label: str = ""):
-    """轮询直到 cond() 返回真值，超时抛 AssertionError。
-
-    轮询期间任何异常都当作「还没好」：节点刚拉起时 DDS 发现没完成、
-    `topic echo` 非零退出都是常态。
-    """
-    deadline = time.time() + timeout
-    last = None
-    while time.time() < deadline:
-        try:
-            last = cond()
-        except Exception as exc:  # noqa: BLE001
-            last = exc
-        if last:
-            return last
-        time.sleep(interval)
-    raise AssertionError(f"等待超时({timeout:.0f}s)：{label}，最后一次={last!r}")
+    return h.wait_until(cond, timeout, interval, label)
 
 
 def _logs(name: str, tail: int = 40) -> str:
-    out = h.docker("logs", "--tail", str(tail), name, timeout=30.0)
-    return (out.stdout or "") + (out.stderr or "")
+    return h.logs(name, tail)
 
 
 def _container_log_has(name: str, text: str) -> bool:
-    out = h.docker("logs", name, timeout=30.0)
-    return text in ((out.stdout or "") + (out.stderr or ""))
+    return h.container_log_has(name, text)
 
 
 def _prepare() -> None:
@@ -385,7 +239,7 @@ def stack():
         print("\n--- recorder ---\n" + _logs(C_RECORDER, 60))
         raise
     finally:
-        h.docker("stop", "-t", "120", C_RECORDER, timeout=180.0)
+        h.stop_container(C_RECORDER, 120)
         # recorder 只在容器 stdout 里打对齐/丢帧统计，rm 前后都拿不到就永远
         # 看不见掉帧原因，所以退出后先落一份到 logs/ 再删容器。
         out = h.docker("logs", C_RECORDER, timeout=60.0)
