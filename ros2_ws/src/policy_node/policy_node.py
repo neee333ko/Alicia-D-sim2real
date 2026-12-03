@@ -234,17 +234,18 @@ class PolicyNode(Node):
         self.policy.to(self.device)
         self.policy.eval()
 
-        # 归一化统计在 checkpoint 的 preprocessor.json / postprocessor.json 里。
-        # 少一个文件就直接报错退出——不要静默跳过归一化，那会让策略输出整个错尺度。
+        # 归一化统计在 checkpoint 的 policy_preprocessor.json /
+        # policy_postprocessor.json 里（lerobot 0.3.4 的固定命名）。少一个文件就
+        # 直接报错退出——不要静默跳过归一化，那会让策略输出整个错尺度。
         self.pre = PolicyProcessorPipeline.from_pretrained(
             pretrained_model_name_or_path=self.policy_path,
-            config_filename="preprocessor.json",
+            config_filename="policy_preprocessor.json",
             to_transition=batch_to_transition,
             to_output=transition_to_batch,
         )
         self.post = PolicyProcessorPipeline.from_pretrained(
             pretrained_model_name_or_path=self.policy_path,
-            config_filename="postprocessor.json",
+            config_filename="policy_postprocessor.json",
             to_transition=policy_action_to_transition,
             to_output=transition_to_policy_action,
         )
