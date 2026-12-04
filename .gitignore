@@ -21,6 +21,9 @@ logs/
 # ---- 读会话时解压出来的临时目录 ----
 .tmp_session_read/
 
+# ---- 集成测试产物（配置快照/日志/录像/socket）----
+tests/integration/_artifacts*/
+
 # ---- Docker 构建缓存与构建日志 ----
 .docker/
 build_*.log

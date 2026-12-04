@@ -116,8 +116,13 @@ def start_driver(
     image: str,
     name: str,
     ready_wait_s: float = 120.0,
+    mode: str = "expert",
 ) -> None:
     """起 orchestrator + sim_expert + sim_bridge + success_detector。
+
+    `mode` 直接传给 orchestrator：expert（采集）或 eval（评测，动作来自
+    policy_node）。评测时 sim_expert 仍然拉起，它只多一个闲置的 Action
+    Server，不影响链路。
 
     四个节点必须在同一个 source 过的 shell 里：`A & B & ...` 拆开后
     `source install/setup.bash` 只作用于第一个，其余三个 import
@@ -137,7 +142,7 @@ def start_driver(
         f"cd {repo_root} && "
         "{ "
         f"python3 ros2_ws/src/orchestrator/orchestrator_node.py --ros-args "
-        f"-p task_file:={task_file} -p out_dir:={log_dir} "
+        f"-p mode:={mode} -p task_file:={task_file} -p out_dir:={log_dir} "
         f"-p ready_wait_s:={ready_wait_s} "
         f"> {log_dir}/node_orchestrator.log 2>&1 & "
         f"python3 ros2_ws/src/sim_expert/sim_expert.py --ros-args "

@@ -90,6 +90,11 @@ def orch():
     node.status = {name: {} for name in node.status_order}
     node.status_timeout = 3.0
     node.ready_wait = 0.2
+    # on_start 按 mode 分派：expert 跑 self.run，eval/eval_real 跑 _run_eval
+    node.mode = "expert"
+    node.continue_event = threading.Event()
+    node.judge_event = threading.Event()
+    node.judge_ok = False
     node.dry_run = False
 
     node.pub_trial = FakePublisher()

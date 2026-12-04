@@ -5,6 +5,9 @@
   1. 订阅 /joint_commands（7 维：6 关节弧度 + 夹爪 0~1），调 SDK 下发
   2. 定时读 SDK 的关节状态，发 /joint_states
 
+另外发 /driver/status（5Hz JSON 心跳）给 orchestrator 的就绪检查用：
+串口 1s 没有有效读数就报 liveness=false，避免带着掉线的臂去跑试次。
+
 整个项目里只有这一个文件允许 import alicia_d_sdk。上层（policy / recorder /
 eval）一律通过话题通信，不许碰串口和厂商 SDK。
 
@@ -27,8 +30,9 @@ import time
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Float64MultiArray
+from std_msgs.msg import Float64MultiArray, String
 from std_srvs.srv import Trigger
 
 try:
@@ -104,6 +108,25 @@ class DriverNode(Node):
         self._connect()
 
         self.srv_home = self.create_service(Trigger, "/arm/home", self._on_home)
+
+        # ---- 状态心跳 ------------------------------------------------------
+        # 和 sim/detector/policy 同一套格式：orchestrator 的 wait_ready 直接读
+        # liveness/readiness。用 latched，后启动的订阅者也能立刻拿到一条。
+        self.pub_status = self.create_publisher(
+            String,
+            "/driver/status",
+            QoSProfile(
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+            ),
+        )
+        # liveness 用"最近一次成功读到状态"判断：串口掉了以后 get_joints() 会
+        # 抛异常或返回空，超过 1s 没有有效读数就当失联。
+        self._last_ok_t = time.monotonic()
+        self._detail = "dry_run" if self.dry_run else "connected"
+        self.create_timer(0.2, self._publish_status)
 
         # 定时器：读状态 + 发命令，全在这一个线程里完成
         self.timer = self.create_timer(1.0 / self.rate_hz, self._tick)
@@ -243,24 +266,59 @@ class DriverNode(Node):
     def _read_state(self):
         if self.dry_run:
             base = self._last_sent or [0.0] * 6
+            self._last_ok_t = time.monotonic()
+            self._detail = "dry_run"
             return list(base), 0.0
 
         try:
             joints = self.robot.get_joints()
             gripper = self.robot.get_gripper()
         except Exception as e:                      # noqa: BLE001
+            self._detail = f"read failed: {e}"
             self.get_logger().error(f"读状态失败：{e}", throttle_duration_sec=2.0)
             return None
 
         if joints is None or len(joints) != 6:
+            self._detail = "empty state"
             self.get_logger().warn("读到空状态，跳过本周期", throttle_duration_sec=2.0)
             return None
         if not all(math.isfinite(v) for v in joints):
+            self._detail = "non-finite state"
             self.get_logger().error(
                 "读到 NaN/Inf 关节角，跳过本周期", throttle_duration_sec=2.0
             )
             return None
+        self._last_ok_t = time.monotonic()
+        self._detail = ""
         return [float(v) for v in joints], float(gripper) if gripper is not None else 0.0
+
+    def _publish_status(self):
+        """5Hz 心跳：liveness/readiness/state。
+
+        liveness 为假 = 1s 内没有成功读到串口状态（掉线/断线）；
+        readiness 为假 = 同上，此刻不能安全接新试次。homing 只是状态，不挡就绪——
+        服务本身是非阻塞的，机械臂复位期间策略命令可以直接接管。
+        """
+        now = time.monotonic()
+        alive = now - self._last_ok_t < 1.0
+        if not alive:
+            state = "error"
+        elif self._homing:
+            state = "homing"
+        elif self._target is not None and now - self._target_t <= self.cmd_timeout:
+            state = "running"
+        else:
+            state = "idle"
+        payload = {
+            "node": "driver",
+            "stamp": time.time(),
+            "liveness": alive,
+            "readiness": alive,
+            "state": state,
+            "detail": self._detail,
+            "dry_run": bool(self.dry_run),
+        }
+        self.pub_status.publish(String(data=json.dumps(payload)))
 
     def _publish_state(self, joints, gripper):
         msg = JointState()

@@ -6,8 +6,9 @@
 
 模式
   expert  仿真里用脚本专家批量生成数据（本期实现）
-  eval    真机/仿真跑策略评测（占位）
-  record  真机人工示范采集（占位）
+  eval    仿真里跑策略评测：/sim/place 摆方块并复位，策略动作驱动同一个 sim
+  eval_real 真机跑策略评测：/arm/home 复位，方块人工摆放（/orch/continue），
+            成功与否也由人打标（/orch/success | /orch/failure）
 
 启动时会先 ping 各个必需服务，缺一个就退出，不会带病跑一整轮。（diff 测试：改动这一行）
 
@@ -49,6 +50,7 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
@@ -107,6 +109,36 @@ def build_eval_trials(task: dict, rng: random.Random) -> list[dict]:
     return trials
 
 
+def build_real_trials(task: dict) -> list[dict]:
+    """真机评测的试次清单：方块人工摆放，没有 stage 随机。
+
+    位置只用于日志和记录（人摆的实际位置以视觉判定为准），次数取
+    task.eval_real.trials，默认 1。
+
+    输入：已解析的 task 字典。
+    输出：试次列表，每项含 id/stage/x/y/z/yaw，与仿真试次字段一致。
+    依赖：task.spawn.cube，无 ROS 依赖。
+    """
+    cfg = task.get("eval_real") or {}
+    count = int(cfg.get("trials", 1))
+    if count <= 0:
+        raise ValueError("eval_real.trials 必须大于 0")
+    cube = task["spawn"]["cube"]
+    center = [float(v) for v in cube["center"]]
+    yaw = math.radians(float(cube.get("yaw_deg", 0.0)))
+    return [
+        {
+            "id": index + 1,
+            "stage": "real",
+            "x": center[0],
+            "y": center[1],
+            "z": center[2],
+            "yaw": yaw,
+        }
+        for index in range(count)
+    ]
+
+
 class Orchestrator(Node):
     def __init__(self):
         super().__init__("orchestrator")
@@ -117,6 +149,10 @@ class Orchestrator(Node):
         self.declare_parameter("out_dir", "/ws/logs")
         self.declare_parameter("status_timeout_s", 3.0)
         self.declare_parameter("ready_wait_s", 3.0)
+        # 真机评测：等复位的上限、等人工摆方块的上限、判定「停稳」的角度阈值
+        self.declare_parameter("home_timeout_s", 30.0)
+        self.declare_parameter("place_timeout_s", 600.0)
+        self.declare_parameter("still_eps_rad", 0.01)
 
         p = self.get_parameter
         self.mode = p("mode").value
@@ -125,19 +161,18 @@ class Orchestrator(Node):
         self.out_dir = p("out_dir").value
         self.status_timeout = float(p("status_timeout_s").value)
         self.ready_wait = float(p("ready_wait_s").value)
+        self.home_timeout = float(p("home_timeout_s").value)
+        self.place_timeout = float(p("place_timeout_s").value)
+        self.still_eps = float(p("still_eps_rad").value)
 
         if not os.path.isfile(self.task_file):
             raise FileNotFoundError(f"找不到任务文件：{self.task_file}")
         with open(self.task_file, encoding="utf-8") as f:
             self.task = yaml.safe_load(f)
 
-        # eval_real 先占位：真机评测的摆位/复位/安全链路都没接，宁可启动就报错
-        if self.mode == "eval_real":
-            self.get_logger().error("mode=eval_real 还没实现（真机评测占位）")
-            raise SystemExit(2)
-        if self.mode not in ("expert", "eval"):
+        if self.mode not in ("expert", "eval", "eval_real"):
             self.get_logger().error(
-                f"未知 mode={self.mode}，只支持 expert / eval / eval_real(占位)"
+                f"未知 mode={self.mode}，只支持 expert / eval / eval_real"
             )
             raise SystemExit(2)
 
@@ -160,7 +195,11 @@ class Orchestrator(Node):
             float(stage0.get("cube_y", self.radius)),
         )
         self.rng = random.Random()
-        if self.mode == "eval":
+        if self.mode == "eval_real":
+            # 真机没有自动判定，等人按成功/失败；给足观察时间
+            real = self.task.get("eval_real") or {}
+            self.trial_timeout = float(real.get("judge_timeout_s", 30.0))
+        elif self.mode == "eval":
             # 判定器自己在 episode.timeout_s 后会给出失败结论；这里多留 5s 只做
             # 兜底，避免两边同时超时、谁先到不确定。
             episode = self.task.get("episode") or {}
@@ -184,6 +223,8 @@ class Orchestrator(Node):
         self.cli_setup = self.create_client(Setup, "/sim/setup", callback_group=cb)
         # 摆方块和机械臂复位是同一个"准备下一条试次"动作，合在这个服务里原子完成
         self.cli_place = self.create_client(Place, "/sim/place", callback_group=cb)
+        # 真机没有 sim 服务，复位走 driver 的 /arm/home（非阻塞，靠 /joint_states 等停稳）
+        self.cli_home = self.create_client(Trigger, "/arm/home", callback_group=cb)
 
         # 专家是长动作：要进度、要能取消，所以走 action 而不是服务
         self.ac_expert = ActionClient(self, RunOnce, "/expert/run_once", callback_group=cb)
@@ -210,12 +251,15 @@ class Orchestrator(Node):
         self.create_subscription(String, "/orch/result", self.on_result, 10, callback_group=cb)
 
         # ---- 下游状态（订阅，不主动 ping） -----------------------------------
-        # 采集盯 expert，评测盯 policy；两侧的状态话题名不同
-        self.status_order = (
-            ("sim", "recorder", "detector", "policy")
-            if self.mode == "eval"
-            else ("sim", "expert", "recorder", "detector")
-        )
+        # 采集盯 expert 且必须有 recorder（数据要落盘）；评测只看执行者和判定器，
+        # recorder 可选——不做录像时不该因为缺它而判整轮未就绪。
+        # 真机没有 sim_app，也没有自动判定（人打标），只看 policy 一路。
+        if self.mode == "eval":
+            self.status_order = ("sim", "detector", "policy")
+        elif self.mode == "eval_real":
+            self.status_order = ("driver", "policy")
+        else:
+            self.status_order = ("sim", "expert", "recorder", "detector")
         for name in self.status_order:
             self.create_subscription(
                 String,
@@ -230,7 +274,31 @@ class Orchestrator(Node):
         self.create_service(Trigger, "/orch/stop", self.on_stop, callback_group=cb)
         self.create_service(Trigger, "/orch/abort", self.on_abort, callback_group=cb)
 
-        self.required = {
+        # ---- 真机专用 --------------------------------------------------------
+        # 复位是异步长动作，orchestrator 靠 /joint_states 判断它停稳了没有。
+        self.js_lock = threading.Lock()
+        self.joint_state = None
+        self.joint_state_t = 0.0
+        self.continue_event = threading.Event()
+        self.judge_event = threading.Event()
+        self.judge_ok = False
+        if self.mode == "eval_real":
+            self.create_subscription(
+                JointState, "/joint_states", self.on_joint_state, 10, callback_group=cb
+            )
+            # 人工摆好方块后按一下：不复位、不重排，只是放行当前试次
+            self.create_service(Trigger, "/orch/continue", self.on_continue, callback_group=cb)
+            # 真机没有自动判定：人看结果，按「成功」或「失败」结束当前试次
+            self.create_service(
+                Trigger, "/orch/success",
+                lambda _q, r: self.on_judge(True, r), callback_group=cb,
+            )
+            self.create_service(
+                Trigger, "/orch/failure",
+                lambda _q, r: self.on_judge(False, r), callback_group=cb,
+            )
+
+        self.required = {} if self.mode == "eval_real" else {
             "sim.setup": self.cli_setup,
             "sim.place": self.cli_place,
         }
@@ -279,6 +347,39 @@ class Orchestrator(Node):
         self.last_result = data
         self.result_event.set()
 
+    def on_joint_state(self, msg: JointState):
+        """缓存最新关节角，真机复位时用它判断机械臂停稳了没有。"""
+        if len(msg.position) < 6:
+            return
+        with self.js_lock:
+            self.joint_state = [float(v) for v in msg.position[:6]]
+            self.joint_state_t = time.monotonic()
+
+    def on_continue(self, _req, resp):
+        """人工确认：方块已摆好，放行当前试次。只在 eval_real 用。"""
+        if self.mode != "eval_real":
+            resp.success = False
+            resp.message = "只有 eval_real 模式需要 continue"
+            return resp
+        self.continue_event.set()
+        resp.success = True
+        resp.message = "continue"
+        self.get_logger().info("收到人工确认，开始当前试次")
+        return resp
+
+    def on_judge(self, ok: bool, resp):
+        """人工判定：/orch/success 或 /orch/failure。只在 eval_real 用。"""
+        if self.mode != "eval_real":
+            resp.success = False
+            resp.message = "只有 eval_real 模式需要人工判定"
+            return resp
+        self.judge_ok = ok
+        self.judge_event.set()
+        resp.success = True
+        resp.message = "success" if ok else "failure"
+        self.get_logger().info(f"收到人工判定：{'成功' if ok else '失败'}")
+        return resp
+
     def on_start(self, _req, resp):
         """开始一轮编排。已经在跑就拒绝，避免两个线程同时驱动同一批服务。"""
         with self.state_lock:
@@ -289,7 +390,7 @@ class Orchestrator(Node):
             self.running = True
             self.abort = False
             self.stop_requested = False
-            target = self._run_eval if self.mode == "eval" else self.run
+            target = self.run if self.mode == "expert" else self._run_eval
             self.run_thread = threading.Thread(target=target, daemon=True)
         self.run_thread.start()
         self.get_logger().info("收到开始请求，编排线程已启动")
@@ -378,8 +479,8 @@ class Orchestrator(Node):
         for name, cli in self.required.items():
             if not cli.wait_for_service(timeout_sec=2.0):
                 missing.append(name)
-        action_name = "policy.run_once" if self.mode == "eval" else "expert.run_once"
-        action_client = self.ac_policy if self.mode == "eval" else self.ac_expert
+        action_name = "policy.run_once" if self.mode in ("eval", "eval_real") else "expert.run_once"
+        action_client = self.ac_policy if self.mode in ("eval", "eval_real") else self.ac_expert
         if not action_client.wait_for_server(timeout_sec=2.0):
             missing.append(action_name)
         if missing:
@@ -536,31 +637,35 @@ class Orchestrator(Node):
             self.get_logger().info("编排线程退出")
 
     def _run_eval(self):
-        """评测主循环：按 stage0/1/2 跑试次，汇总每个变体的成功率。
+        """评测主循环：按 stage0/1/2（仿真）或人工摆放（真机）跑试次并汇总。
 
-        杯子在本轮内不动，开跑前同步一次；方块和机械臂由 /sim/place 每试次复位。
-        试次按 stage 连续排列（stage0 跑完再 stage1），中途出问题也能看出是哪
-        一档不稳。最后按 eval.accept 给每档贴结论：too_easy / usable / too_hard。
+        仿真：杯子在本轮内不动，开跑前同步一次；方块和机械臂由 /sim/place 每
+        试次复位。真机：每试次先 /arm/home 复位，再等人工摆好方块并按 /orch/continue；
+        成功与否等人工按 /orch/success 或 /orch/failure。
+        两边共用同一套汇总逻辑：按变体统计成功率，再按 eval.accept 贴结论。
         """
         try:
             if not self.check_nodes():
                 return 1
 
-            trials = build_eval_trials(self.task, self.rng)
-            cup = [float(v) for v in self.task["spawn"]["cup"]["center"]]
-            if not self.call(
-                self.cli_setup,
-                "sim.setup",
-                Setup.Request(cup_x=cup[0], cup_y=cup[1], cup_z=cup[2]),
-                timeout=5.0,
-            ):
-                self.get_logger().error("场景初始化失败，本轮不跑")
-                return 1
+            if self.mode == "eval_real":
+                trials = build_real_trials(self.task)
+            else:
+                trials = build_eval_trials(self.task, self.rng)
+                cup = [float(v) for v in self.task["spawn"]["cup"]["center"]]
+                if not self.call(
+                    self.cli_setup,
+                    "sim.setup",
+                    Setup.Request(cup_x=cup[0], cup_y=cup[1], cup_z=cup[2]),
+                    timeout=5.0,
+                ):
+                    self.get_logger().error("场景初始化失败，本轮不跑")
+                    return 1
 
             os.makedirs(self.out_dir, exist_ok=True)
             stamp = time.strftime("%Y%m%d_%H%M%S")
             summary = {
-                "mode": "eval",
+                "mode": self.mode,
                 "task": self.task.get("name"),
                 "started": stamp,
                 "trials": [],
@@ -571,12 +676,18 @@ class Orchestrator(Node):
             for trial in trials:
                 if self.abort or self.stop_requested:
                     break
-                self.get_logger().info(
-                    f"=== 评测 {trial['id']}/{len(trials)} {trial['stage']} "
-                    f"位置 ({trial['x']:.3f}, {trial['y']:.3f}) "
-                    f"朝向 {math.degrees(trial['yaw']):.1f}°"
-                )
-                results.append(self.run_trial_eval(trial))
+                if self.mode == "eval_real":
+                    self.get_logger().info(
+                        f"=== 真机评测 {trial['id']}/{len(trials)}（方块人工摆放）"
+                    )
+                    results.append(self.run_trial_real(trial))
+                else:
+                    self.get_logger().info(
+                        f"=== 评测 {trial['id']}/{len(trials)} {trial['stage']} "
+                        f"位置 ({trial['x']:.3f}, {trial['y']:.3f}) "
+                        f"朝向 {math.degrees(trial['yaw']):.1f}°"
+                    )
+                    results.append(self.run_trial_eval(trial))
                 ok = sum(1 for t in results if t["success"])
                 self.get_logger().info(f"进度：{ok}/{len(results)} 成功")
 
@@ -703,15 +814,7 @@ class Orchestrator(Node):
         return trial
 
     def run_trial_eval(self, trial: dict) -> dict:
-        """跑一次评测：摆方块 → 开窗 → 发策略 Action → 等判定/超时 → 停策略 → 关窗。
-
-        和专家试次的根本区别：专家跑完固定序列会自己结束，策略不会。所以这里
-        不能"先等 action 结束、再等判定"，必须同时盯三件事——detector 的
-        /orch/result、策略 Action 自己异常结束、试次超时/中止。任何一件发生
-        就先停策略，确认停住之后才关窗。
-
-        任务成败只看 detector 的结论：成功之后我们主动 cancel，Action 结果是
-        CANCELED 属于正常收尾，不能当成失败。
+        """仿真试次：等下游就绪 → /sim/place 摆方块并复位 → 交给 _drive_trial。
 
         入参是 build_eval_trials 产出的试次（含 stage/x/y/z/yaw），原地补
         success/reason/detector/duration_s 后返回。
@@ -738,14 +841,120 @@ class Orchestrator(Node):
             trial["reason"] = "place_failed"
             return trial
 
-        # 2. 开窗。先设 current_trial 再发 begin：detector 可能回得很快，
+        # 2. 之后的开窗/发动作/等结论两边（仿真、真机）完全一样
+        return self._drive_trial(trial, t0)
+
+    def run_trial_real(self, trial: dict) -> dict:
+        """真机试次：复位 → 等人工摆方块 → 交给策略，后续与仿真共用。
+
+        真机没有 /sim/place：方块由人摆、杯子被视为不动。复位走 /arm/home，
+        该服务非阻塞，所以这里靠 /joint_states 判断机械臂是否停稳。
+        """
+        idx = trial["id"]
+        trial.setdefault("success", False)
+        trial.setdefault("reason", "")
+
+        problems = self.wait_ready(self.ready_wait)
+        if problems:
+            trial["reason"] = "not_ready: " + "; ".join(problems)
+            self.get_logger().warn(f"试次 {idx} 跳过：{trial['reason']}")
+            return trial
+
+        if not self.call(self.cli_home, "arm.home", timeout=10.0):
+            trial["reason"] = "home_failed"
+            return trial
+        if not self._wait_home(self.home_timeout):
+            trial["reason"] = "aborted" if self.abort else "home_timeout"
+            return trial
+        if not self._wait_place(self.place_timeout):
+            trial["reason"] = "aborted" if self.abort else "place_timeout"
+            return trial
+
+        return self._drive_trial(trial, time.monotonic())
+
+    def _wait_home(self, timeout: float) -> bool:
+        """等复位动作结束：一段时间内关节角变化小于 still_eps_rad 即认为停稳。
+
+        不比对目标角度：reset_pose 是相对路径，orchestrator 容器里不一定能解析到
+        同一个文件；「动完了」这个判据与路径无关，也不会因为标定值微调而误判。
+        """
+        time.sleep(0.5)                 # 给 driver 一两个周期真正开始动
+        deadline = time.monotonic() + timeout
+        last = None
+        still_since = None
+        while time.monotonic() < deadline:
+            if self.abort:
+                return False
+            with self.js_lock:
+                q = list(self.joint_state) if self.joint_state is not None else None
+            if q is not None:
+                moved = (
+                    max(abs(a - b) for a, b in zip(q, last)) if last is not None else float("inf")
+                )
+                if moved < self.still_eps:
+                    if still_since is None:
+                        still_since = time.monotonic()
+                    elif time.monotonic() - still_since > 0.8:
+                        self.get_logger().info("机械臂已停稳")
+                        return True
+                else:
+                    still_since = None
+                last = q
+            time.sleep(0.1)
+        return False
+
+    def _wait_place(self, timeout: float) -> bool:
+        """等人工摆好方块并调用 /orch/continue。
+
+        真机上"摆好"没有可靠的外部信号，与其猜，不如让人确认：这比等图像稳定
+        更不容易误判（手伸进视野时图像也会"稳定"）。
+        """
+        self.get_logger().info(
+            "机械臂已复位：请把方块摆到杯口下方，摆好后执行 "
+            "ros2 service call /orch/continue std_srvs/srv/Trigger"
+        )
+        self.continue_event.clear()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.abort or self.stop_requested:
+                return False
+            if self.continue_event.wait(timeout=0.1):
+                return True
+        return False
+
+    def _drive_trial(self, trial: dict, t0: float) -> dict:
+        """开窗 → 发策略 Action → 等判定/超时/中止 → 停策略 → 关窗。
+
+        仿真和真机共用这一段：区别只在开跑前怎么准备（摆位 vs 人工摆放）。
+
+        和专家试次的根本区别：专家跑完固定序列会自己结束，策略不会。所以这里
+        不能"先等 action 结束、再等判定"，必须同时盯三件事——结论事件（仿真
+        等 detector 的 /orch/result，真机等人按 /orch/success|failure）、策略
+        Action 自己异常结束、试次超时/中止。任何一件发生就先停策略，确认停住
+        之后才关窗。
+
+        任务成败只看结论：成功之后我们主动 cancel，Action 结果是 CANCELED
+        属于正常收尾，不能当成失败。
+        """
+        idx = trial["id"]
+
+        # 结论来源：仿真等 detector 的 /orch/result，真机等人按 /orch/success|failure
+        verdict = self.judge_event if self.mode == "eval_real" else self.result_event
+
+        # 1. 开窗。先设 current_trial 再发 begin：detector 可能回得很快，
         #    结论里的 id 对不上会被直接丢掉。
         self.current_trial = idx
         self.result_event.clear()
+        self.judge_event.clear()
         self.last_result = None
+        if self.mode == "eval_real":
+            self.get_logger().info(
+                "试次进行中：看到结果后执行 ros2 service call /orch/success "
+                "或 /orch/failure（std_srvs/srv/Trigger）"
+            )
         self.pub_trial.publish(self._trial_msg(idx, "begin"))
 
-        # 3. 异步发策略 goal。策略一直跑到被取消，所以不能像专家那样阻塞等结果。
+        # 2. 异步发策略 goal。策略一直跑到被取消，所以不能像专家那样阻塞等结果。
         goal = RunOnce.Goal()
         goal.id = idx
         send_fut = self.ac_policy.send_goal_async(goal)
@@ -757,15 +966,18 @@ class Orchestrator(Node):
             return trial
         result_fut = handle.get_result_async()
 
-        # 4. 同时等判定 / 策略异常结束 / 超时 / 中止，谁先到算谁
+        # 3. 同时等判定 / 策略异常结束 / 超时 / 中止，谁先到算谁
         deadline = time.monotonic() + self.trial_timeout
         while time.monotonic() < deadline:
-            if self.result_event.wait(timeout=0.05):
+            if verdict.wait(timeout=0.05):
                 break
             if self.abort or result_fut.done():
                 break
 
-        if self.result_event.is_set() and self.last_result is not None:
+        if self.mode == "eval_real" and self.judge_event.is_set():
+            trial["success"] = bool(self.judge_ok)
+            trial["reason"] = "human_success" if self.judge_ok else "human_failure"
+        elif self.result_event.is_set() and self.last_result is not None:
             trial["success"] = bool(self.last_result.get("success"))
             trial["reason"] = self.last_result.get("reason", "")
             trial["detector"] = self.last_result
@@ -779,9 +991,9 @@ class Orchestrator(Node):
         else:
             trial["reason"] = "timeout"
 
-        # 5. 停策略并等它真的停完。取消被接受不等于执行循环退出：必须等 Action
+        # 4. 停策略并等它真的停完。取消被接受不等于执行循环退出：必须等 Action
         #    返回 CANCELED（result_fut 完成）。停不下来就置 abort，下一轮不做
-        #    /sim/place——机械臂还在动的时候复位是危险的。
+        #    复位——机械臂还在动的时候复位是危险的。
         if not result_fut.done():
             handle.cancel_goal_async()
             if not self._wait_future(result_fut, 5.0):

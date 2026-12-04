@@ -2,13 +2,15 @@
 
 分三层：
 
-  1. 配置解析（真节点）：ground_truth 模式下不需要视觉键；vision 模式仍能
-     读旧键；judge 非法值、配置缺失都要在启动时就报错。
+  1. 配置解析（真节点）：只读真值判定需要的键；配置缺失要在启动时报错。
 
   2. 判定逻辑（object.__new__ + 假时钟）：settle → hold → 成功、超时、
      方块高于杯口、横向越界、夹爪没松开、begin 清缓存、end 兜底。
 
-  3. 状态与模式开关：/detector/status 的两态；ground_truth 下 on_image 直接丢弃。
+  3. 状态：/detector/status 的两态。
+
+真机评测由人打标（orchestrator 的 /orch/success|failure），本节点只做仿真，
+所以没有视觉判定用例。
 
 时间全部由假时钟驱动：_evaluate 只看传入的 now，不读墙钟，所以测试是确定的，
 不靠 sleep。
@@ -42,12 +44,10 @@ det_mod = pytest.importorskip(
 pytest.importorskip("alicia_interfaces", reason="需要先 colcon build alicia_interfaces 并 source")
 
 from alicia_interfaces.msg import ObjectPose  # noqa: E402
-from sensor_msgs.msg import Image  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
 
 
 GT_YAML = """
-judge: ground_truth
 episode:
   settle_s: 0.2
   hold_s: 0.2
@@ -55,27 +55,6 @@ episode:
 cup:
   radius_m: 0.035
 cube:
-  settle_m: 0.002
-gripper:
-  open_min: 0.8
-"""
-
-VISION_YAML = """
-judge: vision
-episode:
-  settle_s: 0.2
-  settle_px: 2.0
-  hold_s: 0.2
-  timeout_s: 1.0
-cup:
-  center_px: [320, 300]
-  radius_px: 35.0
-  margin_px: 5.0
-  radius_m: 0.035
-cube:
-  ranges_lower: [[0, 120, 60]]
-  ranges_upper: [[10, 255, 255]]
-  min_area_px: 200
   settle_m: 0.002
 gripper:
   open_min: 0.8
@@ -95,15 +74,6 @@ class Clock:
         return 1_700_000_000.0 + self.t
 
 
-class FakeMaskPublisher(FakePublisher):
-    def __init__(self, subs: int = 0):
-        super().__init__()
-        self.subs = subs
-
-    def get_subscription_count(self):
-        return self.subs
-
-
 def make_detector(**overrides):
     """绕开 __init__，只注入被测算子真正用到的字段。默认是一套真值模式阈值。"""
     d = object.__new__(det_mod.SuccessDetector)
@@ -111,27 +81,18 @@ def make_detector(**overrides):
     d.get_logger = lambda: logger
     d.logger = logger
 
-    d.judge = "ground_truth"
     d.settle_s = 0.2
-    d.settle_px = 2.0
     d.hold_s = 0.2
     d.timeout_s = 1.0
     d.cup_r_m = 0.035
     d.settle_m = 0.002
-    d.cup_c = (320.0, 300.0)          # 视觉模式杯口圆心
-    d.cup_r = 30.0                    # 视觉模式半径（已扣 margin）
-    d.hsv_ranges = []
-    d.min_area = 200
     d.grip_open_min = 0.8
 
     d.watching = False
     d.t_start = 0.0
     d.hold_since = None
     d.settle_hist = []
-    d.joints = None
     d.gripper = None
-    d.dist_px = float("inf")
-    d.cube_2d = None
     d.cube_3d = None
     d.cube_edge = None
     d.cup_gt = None
@@ -140,7 +101,6 @@ def make_detector(**overrides):
     d.episode_id = -1
 
     d.pub_result = FakePublisher()
-    d.pub_mask = FakeMaskPublisher()
     d.pub_status = FakePublisher()
 
     for k, v in overrides.items():
@@ -210,33 +170,15 @@ def detector_factory(tmp_path, monkeypatch, ros_context):
         node.destroy_node()
 
 
-def test_ground_truth_config_needs_no_vision_keys(detector_factory):
+def test_config_parses_truth_thresholds(detector_factory):
     d = detector_factory(GT_YAML)
 
-    assert d.judge == "ground_truth"
     assert d.cup_r_m == pytest.approx(0.035)
     assert d.settle_m == pytest.approx(0.002)
     assert d.grip_open_min == pytest.approx(0.8)
-    # 视觉参数没配也要能起来，占位成空值
-    assert d.cup_c == (0.0, 0.0)
-    assert d.cup_r == 0.0
-    assert d.hsv_ranges == []
-    assert d.min_area == 0
-
-
-def test_vision_config_still_parses_legacy_keys(detector_factory):
-    d = detector_factory(VISION_YAML)
-
-    assert d.judge == "vision"
-    assert d.cup_c == pytest.approx((320.0, 300.0))
-    assert d.cup_r == pytest.approx(30.0)          # radius_px - margin_px
-    assert d.hsv_ranges == [([0, 120, 60], [10, 255, 255])]
-    assert d.min_area == 200
-
-
-def test_unknown_judge_is_rejected(detector_factory):
-    with pytest.raises(ValueError):
-        detector_factory(GT_YAML.replace("ground_truth", "magic"))
+    assert d.settle_s == pytest.approx(0.2)
+    assert d.hold_s == pytest.approx(0.2)
+    assert d.timeout_s == pytest.approx(1.0)
 
 
 def test_missing_config_file_is_rejected(tmp_path, monkeypatch, ros_context):
@@ -402,55 +344,6 @@ def test_bad_trial_json_is_ignored():
     d.on_episode(String(data="{not json"))
     assert d.watching is False
     assert d.logger.messages("error")
-
-
-# ======================================================================
-# 视觉路径（保留但当前不启用）
-# ======================================================================
-
-def test_vision_path_still_judges(monkeypatch):
-    clock = Clock()
-    monkeypatch.setattr(det_mod, "time", clock)
-    d = make_detector(judge="vision")
-    d.gripper = 1.0
-    begin(d, 13)
-    d.cube_2d = (320.0, 300.0, 0.0, 900)
-
-    run(d, clock, 1.5)
-
-    res = last_result(d)
-    assert res["success"] is True
-    assert res["judge"] == "vision"
-    assert res["dist_px"] == pytest.approx(0.0, abs=1e-3)
-
-
-def test_on_image_is_dropped_in_ground_truth_mode():
-    d = make_detector()
-    img = Image(height=1, width=1, encoding="rgb8", step=3, data=bytes(3))
-
-    d.on_image(img)
-
-    assert d.cube_2d is None
-    assert d.pub_mask.sent == []
-
-
-def test_on_state_requires_seven_values():
-    d = make_detector()
-
-    d.on_state(_joint_state([0.0] * 6))
-    assert d.gripper is None
-
-    d.on_state(_joint_state([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]))
-    assert d.joints == pytest.approx([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
-    assert d.gripper == pytest.approx(0.7)
-
-
-def _joint_state(values):
-    from sensor_msgs.msg import JointState
-
-    msg = JointState()
-    msg.position = [float(v) for v in values]
-    return msg
 
 
 # ======================================================================

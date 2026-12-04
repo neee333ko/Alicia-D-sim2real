@@ -6,7 +6,7 @@
 不写自研节点：UVC 的格式协商、双缓冲、帧超时都交给 ros-humble-v4l2-camera。
 我们只负责参数和标定。
 
-    ros2 launch /ws/src/alicia_d_cameras/launch/bringup.launch.py
+    ros2 launch /ws/src/cameras/launch/bringup.launch.py
 
 参数文件默认读同包的 config/cameras.yaml（按节点名分段，两路各一段）。
 标定文件默认在 /calib 下（宿主 pi/calib 只读挂载进容器）。

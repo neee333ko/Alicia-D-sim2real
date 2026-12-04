@@ -1,30 +1,24 @@
 #!/usr/bin/env python3
-"""success_detector.py — 判定一次试次是否成功，不需要人看。
+"""success_detector.py — 仿真里判定一次试次是否成功。
 
 这是飞轮的闸门：判定靠人按 y/n，一晚上只能跑几十次；自动判定后一晚上几百次。
 
-两种判定模式（配置里 judge 选）：
-  vision        真机用。读图像，看方块的彩色质心是否落在杯口圆内。
-                单目看不出"在杯口上方还是下方"，靠"停稳 + 松手"间接排除。
-  ground_truth  仿真用。读 /object/pose 的三维坐标，直接比距离和高度，
-                没有单目的歧义，判得最准。但只能用于仿真。
+只做仿真：判据用 /object/pose 的三维真值，杯口位置、杯口高度、方块边长都是
+已知量，比单目图像准，也没有"悬在杯口上方还是在杯里"的歧义。真机评测由人
+打标（orchestrator 的 eval_real 直接收人工结论），所以这里不做视觉。
 
-判据（三条同时成立，并保持 hold_s）：
-  1. 方块的彩色质心落在杯口圆内（像素坐标，杯子固定所以只标定一次）
-  2. 最近 settle_s 秒内质心抖动小于 settle_px（停稳了）
-  3. 夹爪已经张开到 open_min 以上（松手了）
+判据（同时成立并保持 hold_s）：
+  1. 方块中心到杯口中心的水平距离 <= 杯内径
+  2. 方块整体低于杯口：中心 z + 半个边长 <= 杯口 z
+  3. 最近 settle_s 秒内水平抖动小于 settle_m（停稳了）
+  4. 夹爪已经张开到 open_min 以上（松手了）
 
-话题/服务
-  订阅  /camera/front/image_raw    sensor_msgs/Image（rgb8）
-        /joint_states             sensor_msgs/JointState（只取夹爪开度，第 7 维）
-        /object/pose              alicia_interfaces/ObjectPose（仿真真值，调试对拍用）
-        /orch/trial               std_msgs/String（决定"什么时候判"，试次级）
-  发布  /orch/result              std_msgs/String：**试次结论**，每个试次恰好一条，带 id。
-                                成功、超时、被手动结束都在这里，含原因和指标。
-                                这是唯一的结论出口，不要再加一个"布尔版"——
-                                两个话题表达同一件事，迟早有人给它们统计出两个数。
-        /detector/mask            sensor_msgs/Image（mono8，调阈值时看这个）
-        /detector/status          5Hz JSON（stamp/liveness/readiness/state）
+话题
+  订阅  /joint_states   JointState（只取夹爪开度，第 7 维）
+        /object/pose    ObjectPose（仿真真值）
+        /orch/trial     String（决定"什么时候判"，试次级）
+  发布  /orch/result     String：**试次结论**，每个试次恰好一条，带 id。
+        /detector/status  5Hz JSON（stamp/liveness/readiness/state）
 
 语义约定：/orch/result 是唯一出口，一个试次一条。
 
@@ -38,62 +32,20 @@
 
 from __future__ import annotations
 
-import array
 import json
 import math
 import os
 import time
 
-import numpy as np
 import rclpy
 import yaml
 from alicia_interfaces.msg import ObjectPose
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import Image, JointState
+from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 
-JOINT_NAMES = ["Joint1", "Joint2", "Joint3", "Joint4", "Joint5", "Joint6"]
 
-
-# --------------------------------------------------------------------- 工具
-def rgb_to_hsv(img: np.ndarray) -> np.ndarray:
-    """HWC uint8 RGB → H(0~180) S(0~255) V(0~255) 的 uint8。
-
-    用整数近似而不是 cv2，只为了控制 HSV 区间，精度够用。
-    """
-    rgb = img.astype(np.int16)
-    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    mx = np.max(rgb, axis=2)
-    mn = np.min(rgb, axis=2)
-    diff = (mx - mn).astype(np.int16)
-
-    s = np.where(mx == 0, 0, (diff * 255) // np.maximum(mx, 1)).astype(np.int16)
-    v = mx.astype(np.int16)
-
-    # 色相按 60° 分段，最后压缩到 0~180
-    h = np.zeros_like(mx, dtype=np.int16)
-    nonzero = diff > 0
-    rmax = nonzero & (mx == r)
-    gmax = nonzero & (mx == g) & ~rmax
-    bmax = nonzero & (mx == b) & ~rmax & ~gmax
-    h[rmax] = (60 * ((g[rmax] - b[rmax]) / diff[rmax])) % 360
-    h[gmax] = 60 * ((b[gmax] - r[gmax]) / diff[gmax]) + 120
-    h[bmax] = 60 * ((r[bmax] - g[bmax]) / diff[bmax]) + 240
-    h = (h // 2).astype(np.uint8)          # 0~180
-    return np.stack([h, s.astype(np.uint8), v.astype(np.uint8)], axis=2)
-
-
-def hsv_mask(hsv: np.ndarray, ranges: list) -> np.ndarray:
-    """ranges 是 [(lower, upper), ...]，任一区间命中即为真（红色跨 0 需要用两段）。"""
-    mask = np.zeros(hsv.shape[:2], dtype=bool)
-    h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    for lo, hi in ranges:
-        mask |= (h >= lo[0]) & (h <= hi[0]) & (s >= lo[1]) & (s <= hi[1]) & (v >= lo[2]) & (v <= hi[2])
-    return mask
-
-
-# --------------------------------------------------------------------- 节点
 class SuccessDetector(Node):
     def __init__(self):
         super().__init__("success_detector")
@@ -107,32 +59,15 @@ class SuccessDetector(Node):
 
         ep = self.cfg.get("episode", {})
         self.settle_s = float(ep.get("settle_s", 0.5))
-        self.settle_px = float(ep.get("settle_px", 2.0))
         self.hold_s = float(ep.get("hold_s", 2.0))
         self.timeout_s = float(ep.get("timeout_s", 15.0))
 
-        self.judge = str(self.cfg.get("judge", "vision"))
-        if self.judge not in ("vision", "ground_truth"):
-            raise ValueError(f"judge 只能是 vision 或 ground_truth，收到 {self.judge}")
+        cup = self.cfg.get("cup", {})
+        # 只从配置取杯内径：杯口位置、杯口高度、方块边长都来自 /object/pose
+        self.cup_r_m = float(cup.get("radius_m", 0.028))
 
-        cup = self.cfg["cup"]
-        # 真值模式只从配置取杯内径：杯口位置、杯口高度、方块边长都来自 /object/pose
-        self.cup_r_m = float(cup.get("radius_m", 0.035))
-
-        cube = self.cfg["cube"]
+        cube = self.cfg.get("cube", {})
         self.settle_m = float(cube.get("settle_m", 0.002))
-
-        # 像素/HSV 参数只有 vision 用得上，真值模式不读，配置里也不必留
-        if self.judge == "vision":
-            self.cup_c = (float(cup["center_px"][0]), float(cup["center_px"][1]))
-            self.cup_r = float(cup["radius_px"]) - float(cup.get("margin_px", 0))
-            self.hsv_ranges = list(zip(cube["ranges_lower"], cube["ranges_upper"]))
-            self.min_area = int(cube["min_area_px"])
-        else:
-            self.cup_c = (0.0, 0.0)
-            self.cup_r = 0.0
-            self.hsv_ranges = []
-            self.min_area = 0
 
         grip = self.cfg.get("gripper", {})
         self.grip_open_min = float(grip.get("open_min", 0.8))
@@ -142,26 +77,15 @@ class SuccessDetector(Node):
         self.t_start = 0.0
         self.hold_since = None
         self.settle_hist = []          # (t, x, y)
-        self.joints = None             # 6 关节弧度
         self.gripper = None
-        self.dist_px = float("inf")      # 视觉模式：到杯口圆心的像素距离
-        self.cube_2d = None              # 视觉模式：(cx, cy, t, area)
-        self.cube_3d = None              # 真值模式：(x, y, z, t)，方块几何中心
-        self.cube_edge = None            # 方块边长，判"整体低于杯口"要用
-        self.cup_gt = None               # 杯口中心（世界坐标），z 就是杯口高度
+        self.cube_3d = None            # (x, y, z, t)，方块几何中心
+        self.cube_edge = None          # 方块边长，判"整体低于杯口"要用
+        self.cup_gt = None             # 杯口中心（世界坐标），z 就是杯口高度
         self.dist_m = float("inf")
         self.gt_pose = None
         self.episode_id = -1
 
-        # ---- 内部时钟：判定用的是耗时，不跟 ROS 时钟绑定 -------------------
-        self.qos_img = QoSProfile(
-            reliability=ReliabilityPolicy.BEST_EFFORT,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=5,
-        )
-
         self.pub_result = self.create_publisher(String, "/orch/result", 10)
-        self.pub_mask = self.create_publisher(Image, "/detector/mask", self.qos_img)
         # 状态用 latched：orchestrator 后启动也能立刻拿到最后一条
         self.pub_status = self.create_publisher(
             String,
@@ -174,7 +98,6 @@ class SuccessDetector(Node):
             ),
         )
 
-        self.create_subscription(Image, "/camera/front/image_raw", self.on_image, self.qos_img)
         self.create_subscription(JointState, "/joint_states", self.on_state, 10)
         self.create_subscription(ObjectPose, "/object/pose", self.on_object, 10)
         self.create_subscription(
@@ -189,13 +112,13 @@ class SuccessDetector(Node):
             ),
         )
 
-        # 判定独立成定时器：仿真用真值时可能根本没有图像流
+        # 判定独立成定时器：图像不参与判定，有没有相机都能判
         self.create_timer(1.0 / 30.0, self._evaluate)
         # orchestrator 的 status_timeout_s=3.0，5Hz 足够，也留足网络抖动余量
         self.create_timer(0.2, self._publish_status)
 
         self.get_logger().info(
-            f"success_detector 就绪（{self.judge}）：杯口 ({self.cup_c[0]:.0f},{self.cup_c[1]:.0f}) r={self.cup_r:.0f}px，"
+            f"success_detector 就绪：杯内径 {self.cup_r_m * 1000:.0f}mm，"
             f"保持 {self.hold_s}s，超时 {self.timeout_s}s"
         )
 
@@ -203,7 +126,6 @@ class SuccessDetector(Node):
     def on_state(self, msg: JointState):
         if len(msg.position) < 7:
             return
-        self.joints = [float(v) for v in msg.position[:6]]
         self.gripper = float(msg.position[6])
 
     def on_episode(self, msg: String):
@@ -223,13 +145,11 @@ class SuccessDetector(Node):
             self.t_start = time.monotonic()
             self.hold_since = None
             self.settle_hist.clear()
-            self.cube_2d = None
             # 真值缓存也要清：残留的上一试次位置会让新试次开头直接判成功
             self.cube_3d = None
             self.cube_edge = None
             self.cup_gt = None
             self.gt_pose = None
-            self.dist_px = float("inf")
             self.dist_m = float("inf")
             self.get_logger().info(f"开始判断试次 #{ep_id}")
         elif event == "end":
@@ -239,28 +159,8 @@ class SuccessDetector(Node):
         else:
             self.get_logger().warn(f"未知 event：{event}", throttle_duration_sec=5.0)
 
-    # ---------------------------------------------------------------- 观测
-    def on_image(self, msg: Image):
-        """只负责"看到方块在哪"，不判定。判定统一在 _evaluate 里。"""
-        # 真值模式不看图像。sim 的相机也在 30Hz 发，转 HSV 一帧要几毫秒，
-        # 白占单线程 executor，还会推迟 _evaluate 的 hold 计时。
-        if self.judge != "vision":
-            return
-        img = self._to_rgb(msg)
-        if img is None:
-            return
-        mask = hsv_mask(rgb_to_hsv(img), self.hsv_ranges)
-        self._publish_mask(mask, msg.header.stamp)
-
-        area = int(mask.sum())
-        if area < self.min_area:
-            self.cube_2d = None
-            return
-        ys, xs = np.nonzero(mask)
-        self.cube_2d = (float(xs.mean()), float(ys.mean()), time.monotonic(), area)
-
     def on_object(self, msg: ObjectPose):
-        """仿真真值。ground_truth 模式用它判定；vision 模式只拿来对拍。
+        """仿真真值。
 
         每帧都带杯子和方块：杯子由 /sim/setup 定，方块由 /sim/place 摆，
         所以判据必须用消息里的值，不能用配置文件里写死的坐标。
@@ -281,32 +181,16 @@ class SuccessDetector(Node):
             self._publish_result(False, "timeout")
             return
 
-        if self.judge == "ground_truth":
-            ok = self._check_ground_truth(now)
-        else:
-            ok = self._check_vision(now)
-
-        if ok and self.hold_since is not None and now - self.hold_since >= self.hold_s:
+        if self._check_truth(now) and self.hold_since is not None and now - self.hold_since >= self.hold_s:
             self.watching = False
             self._publish_result(True, "success")
 
-    def _check_vision(self, now: float) -> bool:
-        if self.cube_2d is None:
-            self.dist_px = float("inf")
-            return self._fail()
-        cx, cy, _t, _area = self.cube_2d
-        self.dist_px = math.hypot(cx - self.cup_c[0], cy - self.cup_c[1])
-        inside = self.dist_px <= self.cup_r
-        settled = self._settled(now, (cx, cy), self.settle_px)
-        released = self.gripper is not None and self.gripper >= self.grip_open_min
-        return self._hold(inside and settled and released, now)
+    def _check_truth(self, now: float) -> bool:
+        """三维距离 + 高度。
 
-    def _check_ground_truth(self, now: float) -> bool:
-        """真值模式：三维距离 + 高度。
-
-        这是唯一能真正区分"在杯里"和"悬在杯口上方"的判据——单目做不到。
-        杯口位置和方块边长都用 /object/pose 的当前值：它们由 /sim/setup、
-        /sim/place 决定，写死在配置里换个位置就判错。
+        这是唯一能真正区分"在杯里"和"悬在杯口上方"的判据。杯口位置和方块
+        边长都用 /object/pose 的当前值：它们由 /sim/setup、/sim/place 决定，
+        写死在配置里换个位置就判错。
         """
         if self.cube_3d is None or self.cup_gt is None or self.cube_edge is None:
             self.dist_m = float("inf")
@@ -352,8 +236,7 @@ class SuccessDetector(Node):
             "success": bool(success),
             "reason": reason,
             "hold_ms": int((time.monotonic() - self.hold_since) * 1000) if self.hold_since else 0,
-            "judge": self.judge,
-            "dist_px": round(self.dist_px, 1) if math.isfinite(self.dist_px) else None,
+            "judge": "ground_truth",
             "dist_m": round(self.dist_m, 4) if math.isfinite(self.dist_m) else None,
             "duration_s": round(time.monotonic() - self.t_start, 2),
             "gt_pose": self.gt_pose,
@@ -373,36 +256,10 @@ class SuccessDetector(Node):
             "readiness": not self.watching,
             "state": "judging" if self.watching else "idle",
             "episode": self.episode_id,
-            "judge": self.judge,
+            "judge": "ground_truth",
             "has_truth": self.cube_3d is not None,
         }
         self.pub_status.publish(String(data=json.dumps(payload)))
-
-    def _publish_mask(self, mask: np.ndarray, stamp):
-        # 纯诊断话题：没人订阅就不发，省掉 30Hz × 300KB 的拷贝
-        if self.pub_mask.get_subscription_count() == 0:
-            return
-        msg = Image()
-        msg.header.stamp = stamp
-        msg.height, msg.width = mask.shape
-        msg.encoding = "mono8"
-        msg.step = msg.width
-        # 和 sim_bridge 同一个坑：给 uint8[] 赋 bytes 会走逐元素校验，慢 500 倍
-        msg.data = array.array("B", (mask.astype(np.uint8) * 255).tobytes())
-        self.pub_mask.publish(msg)
-
-    @staticmethod
-    def _to_rgb(msg: Image):
-        buf = np.frombuffer(msg.data, dtype=np.uint8)
-        try:
-            if msg.encoding in ("rgb8", "bgr8"):
-                img = buf.reshape(msg.height, msg.width, 3)
-                return img[:, :, ::-1] if msg.encoding == "bgr8" else img
-            if msg.encoding in ("mono8", "8UC1"):
-                return np.repeat(buf.reshape(msg.height, msg.width, 1), 3, axis=2)
-        except ValueError:
-            return None
-        return None
 
 
 def main():

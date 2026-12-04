@@ -151,6 +151,59 @@ def test_wait_ready_exits_on_abort(orch):
     assert time.monotonic() - t0 < 0.5
 
 
+# ---------------------------------------------------------------- eval_real
+def test_build_real_trials_defaults_to_one():
+    """真机试次次数取 eval_real.trials，缺省 1 条；位置只用于记录。"""
+    task = {
+        "spawn": {"cube": {"center": [0.30, -0.12, 0.0125], "yaw_deg": 0}},
+    }
+    trials = orchestrator_node.build_real_trials(task)
+
+    assert len(trials) == 1
+    assert trials[0]["id"] == 1
+    assert trials[0]["stage"] == "real"
+    assert trials[0]["x"] == pytest.approx(0.30)
+
+
+def test_build_real_trials_honours_count():
+    task = {
+        "spawn": {"cube": {"center": [0.30, -0.12, 0.0125]}},
+        "eval_real": {"trials": 3},
+    }
+    trials = orchestrator_node.build_real_trials(task)
+
+    assert [t["id"] for t in trials] == [1, 2, 3]
+
+
+def test_build_real_trials_rejects_zero():
+    task = {
+        "spawn": {"cube": {"center": [0.0, 0.0, 0.0]}},
+        "eval_real": {"trials": 0},
+    }
+    with pytest.raises(ValueError):
+        orchestrator_node.build_real_trials(task)
+
+
+def test_on_judge_records_human_success(orch):
+    orch.mode = "eval_real"
+    resp = types.SimpleNamespace(success=False, message="")
+
+    orch.on_judge(True, resp)
+
+    assert resp.success is True
+    assert orch.judge_ok is True
+    assert orch.judge_event.is_set()
+
+
+def test_on_judge_rejected_outside_eval_real(orch):
+    resp = types.SimpleNamespace(success=False, message="")
+
+    orch.on_judge(True, resp)
+
+    assert resp.success is False
+    assert orch.judge_event.is_set() is False
+
+
 # ---------------------------------------------------------------- 启停控制
 def test_on_start_first_time(orch):
     resp = types.SimpleNamespace(success=False, message="")
